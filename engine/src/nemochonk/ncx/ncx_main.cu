@@ -2205,6 +2205,8 @@ struct Engine {
     // ---- DMTP-5 speculative drafting (ncx_dmtp.inc) ----
 #if defined(STRATA_USE_HIP)
     static constexpr bool batch_logits = false;  // ncx_batch_step.inc is CUDA only
+    static constexpr bool batch_wanted() { return false; }
+    const char* batch_refusal(bool) const { return nullptr; }
     bool batch_ready(int) { return false; }
     void batch_settle() {}
     void batch_forward(const int*, int) {}
@@ -2214,6 +2216,8 @@ struct Engine {
     struct BatchStep;
     BatchStep* bstep = nullptr;
     bool batch_logits = false;      // the last graph of the last token has filled d_logits
+    static bool batch_wanted();     // NCX_BATCH=1
+    const char* batch_refusal(bool cpu_decided) const;  // what keeps this run on the former path, or nullptr
     bool batch_ready(int M);        // M rows: 1, or a window (record_hist)
     void batch_mixer(Layer& l, bool sel, int M);
     void batch_slice(int m, bool sel, int M);
@@ -2238,6 +2242,7 @@ struct Engine {
         if (!cpool || (cpu_max_pinned <= 0 && cpu_max_pageable <= 0)) return false;
         const char* cpu_env = std::getenv("NCX_CPU_EXPERTS");
         if (cpu_threads > 0 || (cpu_env && std::atoi(cpu_env) > 0)) return true;
+        if (batch_wanted() && !batch_refusal(true)) return true;  // the graphs of a window need the CPU for the absent experts
         if (cpu_max_pinned > 0 && cpu_max_pageable > 0 && tier.pageable_bytes > 0) return true;
         const double link_cut = acfg.cpu_off_link_gbs > 0.f ? (double)acfg.cpu_off_link_gbs : 18.0;
         return link_gbs > 0.0 && link_gbs < link_cut;
@@ -3980,6 +3985,7 @@ void Engine::setup_experts() {
         const char* cpu_env = std::getenv("NCX_CPU_EXPERTS");
         const bool cpu_explicit = (cpu_threads >= 0) || (cpu_env != nullptr);
         const int probe_thr = cpu_env ? std::atoi(cpu_env) : thr;
+        const bool batch_cpu = !cpu_explicit && batch_wanted() && !batch_refusal(false);  // its graphs need the CPU for the absent experts: on whatever the link and the pool
 #if defined(STRATA_USE_HIP)
         // AMD / HIP: probe pinned H2D bandwidth with ASPM wake-up retries (PR #10436) so Gen1 idle sleep never misclassifies fast links.
         if (probe_thr > 0) {
@@ -4026,7 +4032,7 @@ void Engine::setup_experts() {
         }
 #endif
         // Ampere class: when the pool already holds a large share of the experts the PCIe copy path is faster than computing the misses on the CPU (3090: 90.7 vs 83.7-85.5 tok/s)
-        if (!cpu_explicit && acfg.cpu_off_pool_frac > 0 && (double)tier.nslots >= acfg.cpu_off_pool_frac * (double)total_experts) thr = 0;
+        if (!cpu_explicit && !batch_cpu && acfg.cpu_off_pool_frac > 0 && (double)tier.nslots >= acfg.cpu_off_pool_frac * (double)total_experts) thr = 0;
         if (probe_thr > 0 && link_gbs <= 0.0) {
             // Probe pinned H2D bandwidth with ASPM / Gen1 idle wake-up retry (PR #10436) using a light 32 MiB buffer so 8 GB cards never OOM during probe.
             void* hp = nullptr;
@@ -4046,7 +4052,8 @@ void Engine::setup_experts() {
                 }
                 link_gbs = best_gbs;
                 if (!cpu_explicit) {
-                    const bool fast_link = link_gbs >= acfg.cpu_off_link_gbs;
+                    const bool batch_keeps = batch_cpu && thr > 0 && link_gbs >= acfg.cpu_off_link_gbs;
+                    const bool fast_link = link_gbs >= acfg.cpu_off_link_gbs && !batch_keeps;
                     // sp-itl: a fast link times CPU experts against copies, unless the arch explicitly disables CPU experts on fast links (RDNA4: +22-26% plain decode & bit-exact parity).
                     if (fast_link && (acfg.cpu_off_on_fast_link || (std::getenv("NCX_CPU_CALIB") && std::atoi(std::getenv("NCX_CPU_CALIB")) == 0))) {
                         thr = 0;
@@ -4057,7 +4064,8 @@ void Engine::setup_experts() {
                     } else {
                         cpu_admit = 2;  // slow link: promote an expert into VRAM after the 2nd CPU-served miss (3 -> 2: +4% 5060 Ti, +5% 4070 Ti)
                     }
-                    std::fprintf(stderr, "[ncx] host link %.1f GB/s (pinned H2D): CPU experts %s (off at >= %.0f GB/s)\n", link_gbs, cpu_calib ? "to be timed against the copy path" : thr > 0 ? "on" : "off", acfg.cpu_off_link_gbs);
+                    if (batch_keeps) std::fprintf(stderr, "[ncx] host link %.1f GB/s (pinned H2D): CPU experts on, NCX_BATCH=1 needs them\n", link_gbs);
+                    else std::fprintf(stderr, "[ncx] host link %.1f GB/s (pinned H2D): CPU experts %s (off at >= %.0f GB/s)\n", link_gbs, cpu_calib ? "to be timed against the copy path" : thr > 0 ? "on" : "off", acfg.cpu_off_link_gbs);
                 } else {
                     std::fprintf(stderr, "[ncx] host link %.1f GB/s (pinned H2D): CPU experts explicit (%d threads)\n", link_gbs, probe_thr);
                 }
@@ -4807,6 +4815,7 @@ bool Engine::vision_borrow_vram(size_t want_bytes, void** out_ptr, size_t* out_b
     if (fb >= want_bytes + (192ull << 20)) return false;
     if (tier.full || !tier.d_pool || tier.nhot_active <= 0) return false;
     if (pp_on) pp_end();
+    batch_settle();  // an expert still on its way would be entered later, in a place that is lent
     CK(cudaStreamSynchronize(st));
     if (st2) CK(cudaStreamSynchronize(st2));
     if (st3) CK(cudaStreamSynchronize(st3));
@@ -5068,6 +5077,7 @@ bool Engine::ensure_kv_for(int tokens) {
             const size_t cur_mapped = pool_arena.mapped_bytes();
             if (cur_mapped < scratch_end + gran) return ncx::KvArena::Handle{};
             if (!streams_synced) {
+                batch_settle();  // the places that go away may hold experts its graphs count on, or one still on its way
                 CK(cudaStreamSynchronize(st));
                 if (st2) CK(cudaStreamSynchronize(st2));
                 if (st3) CK(cudaStreamSynchronize(st3));

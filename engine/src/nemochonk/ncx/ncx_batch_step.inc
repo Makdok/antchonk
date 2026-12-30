@@ -14,7 +14,7 @@
 // on the card. Promotions are chosen at the end of a token, copied on the copy stream into the slot of an expert this token did not use, and enter the table when their copy is done.
 //
 // From antchonk 0.3 by Makdok (https://github.com/Makdok/antchonk, MIT), ported to Strata and opened to .strata packs by mlg583.
-//   NCX_BATCH=1       this path (off by default)
+//   NCX_BATCH=1       this path (off by default). The CPU experts stay on for it, on any link; NCX_CPU_EXPERTS and --cpu-experts still win, and 0 keeps the former path
 //   NCX_BATCH_BUDGET=n   promotions per token (default 64; NCX_PROMO_BUDGET=0 stops them on both paths)
 //   NCX_BATCH_TIME=1     where the time of a token goes, every 256 tokens or 64 windows; 2: the time of each graph alone on the card (slows the tokens down)
 struct Engine::BatchStep {
@@ -50,13 +50,39 @@ struct Engine::BatchStep {
     struct Times { double begin = 0, ids = 0, cpu = 0, launch = 0, end = 0; long n = 0, wait = 0, jobs = 0; } t[ncx::batch::ROWS + 1];  // by number of rows
 };
 
-bool Engine::batch_ready(int M) {
+bool Engine::batch_wanted() {
     static const bool wanted = std::getenv("NCX_BATCH") && std::atoi(std::getenv("NCX_BATCH")) != 0;
-    if (!wanted || kv_stream_on || tier.full || tier.direct_pin || peer || !cpool || !cpu_experts_on || !early_on || !d_tab_all || !stc || tier.nhot_active <= 0) return false;
-    if (sm120_idx_on || sm120_overlap_on) return false;  // these keep a second copy of the indexer keys, and pointers to the experts of the pool
-    if (pp_on || img_active || prof || record_hist != (M > 1) || tap_cb || sub_cb || !taps_dir.empty() || f16tc) return false;
+    return wanted;
+}
+
+// setup_experts asks before it decides on the CPU experts (cpu_decided = false): they are only kept for a run that will use these graphs
+const char* Engine::batch_refusal(bool cpu_decided) const {
+    if (tier.full) return "every expert is on the card";
+    if (tier.direct_pin || acfg.direct_pin) return "NCX_DIRECT_PIN is on";
+    if (peer) return "two cards share the model";
+    if (kv_stream_on) return "the KV cache is not on the card";
+    if (kv_type != NcKvType::BF16) return "the KV cache is not bf16";
+    if (pack.mx_blocks) return "the experts of this GGUF are MXFP4 blocks";  // the CPU cannot read them in the file
+    if (f16tc) return "the FP16 trunk is on (NCX_F16_TRUNK=0 turns it off)";
+    const char* overlap = std::getenv("NCX_SM120_OVERLAP");  // decided after the CPU experts
+    if (sm120_idx_on || sm120_overlap_on || sm120_v3_trunk_on || (overlap && std::atoi(overlap) != 0)) return "a NCX_SM120_* path is on";  // these keep a second copy of the indexer keys, or pointers to the experts of the pool
+    if (!early_on) return "NCX_EARLY=0";
+    if (cpu_decided && !cpool) return "there are no CPU experts (NCX_CPU_EXPERTS=0, --cpu-experts 0, NCX_CPU_MAX_PINNED=0, or less than 8 CPU threads)";
+    return nullptr;
+}
+
+bool Engine::batch_ready(int M) {
+    if (!batch_wanted()) return false;
+    if (const char* why = batch_refusal(true)) {
+        static bool told = false;
+        if (!told) std::fprintf(stderr, "[batch] NCX_BATCH=1 is not used: %s\n", why);
+        told = true;
+        return false;
+    }
+    if (!cpu_experts_on || !d_tab_all || !stc || tier.nhot_active <= 0) return false;
+    if (pp_on || img_active || prof || record_hist != (M > 1) || tap_cb || sub_cb || !taps_dir.empty()) return false;
     if (M < 1 || M > ncx::batch::ROWS || M > Tmax || M > logit_rows || idx_scores_elems < (size_t)M * (((size_t)max_ctx + 3) & ~(size_t)3)) return false;
-    if (kv_type != NcKvType::BF16 || (((size_t)M * emb_row_bytes + 15) & ~(size_t)15) > (size_t)ncx::batch::EMB_MAX || split_slots_cap < (size_t)M * 32 || !d_split_o || !d_split_ml || !d_idx_scores)
+    if ((((size_t)M * emb_row_bytes + 15) & ~(size_t)15) > (size_t)ncx::batch::EMB_MAX || split_slots_cap < (size_t)M * 32 || !d_split_o || !d_split_ml || !d_idx_scores)
         return false;
     if (M > 1 && !(pos + 1 > DSA_TOPK || pos + M <= DSA_TOPK)) return false;  // every row of a window reads the cache in the same way
     if (bstep) {
@@ -229,6 +255,7 @@ void Engine::batch_settle() {
     batch_land(true);
     for (int g : bstep->changed) tab_dirty[(size_t)(g / NEXP)] = 1;
     bstep->changed.clear();
+    if (bstep->synced) vlru.rebuild(tier.nhot_active, tier.slot_cap, tier.slot_g, tier.last);  // the former path chooses its victims there
     bstep->synced = false;
 }
 
@@ -374,12 +401,12 @@ void Engine::batch_forward(const int* ids, int M) {
             const TierHome home = source_home(g);
             if (home == HOME_PACK) {
                 ++tier.ssd_reads;
-                ncx_prefetch_mmap(pack.map + x.off, x.w1_raw_bytes);
-                ncx_prefetch_mmap(pack.map + x.w2_file_off, x.w2_raw_bytes);
+                ncx_prefetch_mmap(pack.at(x.off), x.w1_raw_bytes);
+                ncx_prefetch_mmap(pack.at(x.w2_file_off), x.w2_raw_bytes);
             }
             ncx::NcxCpuExpertJob& j = c.jobs[nj];
-            j.slab = home == HOME_PINNED ? tier.h_pin + tier.pin_off[(size_t)g] : home == HOME_PAGEABLE ? tier.h_pageable.data() + tier.pageable_off[(size_t)g] : pack.map + x.off;
-            j.w2_ptr = home == HOME_PACK ? pack.map + x.w2_file_off : nullptr;
+            j.slab = home == HOME_PINNED ? tier.pin_host_ptr(g) : home == HOME_PAGEABLE ? tier.h_pageable.data() + tier.pageable_off[(size_t)g] : pack.at(x.off);
+            j.w2_ptr = home == HOME_PACK ? pack.at(x.w2_file_off) : nullptr;
             j.w2off = h_tab_meta[(size_t)g].w2off;
             j.c1 = h_tab_meta[(size_t)g].c1;
             j.c2 = h_tab_meta[(size_t)g].c2;
