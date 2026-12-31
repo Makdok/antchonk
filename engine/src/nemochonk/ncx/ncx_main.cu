@@ -757,6 +757,7 @@ struct Engine {
     bool profile_loaded = false;
     double vram_cap_gib = 0;        // 0 = whole GPU
     double ram_gib = -1;            // pinned host budget for cold experts, <0 = auto
+    double conversations_gib = 0;   // RAM that the parked conversations may take (--conversation-cache-mib)
     float* d_xh = nullptr;          // [8, 12288] activation scratch for the int8 GEMV
     bf16* d_wscratch = nullptr;     // dequant scratch for M > 8
     size_t wscratch_elems = 0;
@@ -3400,6 +3401,7 @@ void Engine::setup_experts() {
     double pin_alloc_s = 0, avail_after_pin = 0;
     {
         double ram_budget_gib = ram_gib;
+        bool small_steps = false;  // the size asked for is close to what Windows allows
         if (ram_budget_gib < 0) {
             const double avail_gib = ncx_host_avail_bytes() / 1073741824.0;
             // owner policy 12-19: "Full performance" keeps 2 GiB of RAM free (the host passes --ram-gib itself for "Leave room for my work", 20% of RAM free)
@@ -3414,6 +3416,12 @@ void Engine::setup_experts() {
                 double win_pin_cap = avail_gib >= 36.0 ? 22.0 : (pack.is_gguf ? 14.8 : 14.0);  // 32 GB Windows host: 15.0 GiB of pinned memory in all, measured
                 // Windows locks a little less than half of the RAM it sees, and integrated graphics hides some of it (often 31.1 GiB of 32): same margin as on the 31.9 GiB of the test PC
                 const double total_gib = ncx_host_total_bytes() / 1073741824.0;
+                // More than 40 GiB: the share of the RAM that the 32 GB host locks (14.8 of 31.9), as long as 10 GiB of what is free now stay for the rest, the parked conversations and the
+                // picture reader of the processor not counted. What is locked cannot be taken back. Tried on 64 GB by a user: 28.9 GiB is accepted, 33 is not
+                if (pack.is_gguf && total_gib > 40.0) {
+                    win_pin_cap = std::max(14.8, std::min(0.464 * total_gib, avail_gib - 10.0 - conversations_gib - (vision_loaded_cpu ? 3.0 : 0.0)));
+                    small_steps = true;
+                }
                 if (pack.is_gguf && total_gib > 8.0) win_pin_cap = std::min(win_pin_cap, total_gib / 2 - 1.15);
                 if (ram_budget_gib > win_pin_cap) ram_budget_gib = win_pin_cap;
             }
@@ -3444,7 +3452,7 @@ void Engine::setup_experts() {
             std::vector<int> pinned;
             std::vector<int64_t> offsets;
             uint64_t off = 0;
-            for (int attempt = 0; attempt < (pack.is_gguf ? 8 : 4) && budget >= (1ull << 30); ++attempt) {
+            for (int attempt = 0; attempt < (small_steps ? 18 : pack.is_gguf ? 8 : 4) && budget >= (1ull << 30); ++attempt) {
                 offsets.assign(total_experts, -1);
                 pinned.clear();
                 off = 0;
@@ -3480,7 +3488,7 @@ void Engine::setup_experts() {
                 (void)cudaGetLastError();
                 std::fprintf(stderr, "[ncx] pinned RAM tier: %.2f GiB allocation failed (%s); backing off\n",
                              off / 1073741824.0, cudaGetErrorString(alloc_rc));
-                budget = pack.is_gguf ? off / 8 * 7 : (off * 3) / 4;
+                budget = small_steps && attempt < 3 && off > (8ull << 30) ? off - (1ull << 30) : pack.is_gguf ? off / 8 * 7 : (off * 3) / 4;
             }
             if (!pin) {
                 std::fprintf(stderr, "[ncx] pinned RAM tier: unavailable; experts remain on pageable/PACK\n");
@@ -6374,6 +6382,7 @@ int main(int argc, char** argv) {
     e.peer_share0 = peer_share0_arg;
     e.vram_cap1_gib = vram_cap1;
     e.ram_gib = ram_gib_arg;
+    e.conversations_gib = cmd == "serve" && prefix_cache_arg != 0 && conv_cache_mib_arg > 0 ? conv_cache_mib_arg / 1024.0 : 0.0;
     e.want_golden = (cmd == "golden");
     if (cmd == "image" && (vision_pack.empty() || image_path.empty() || ids_file.empty())) {
         std::fprintf(stderr, "image needs --vision, --image, --ids-file\n");
