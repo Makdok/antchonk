@@ -104,7 +104,7 @@ void Engine::c2_assist_start(const std::vector<std::vector<int>>& by_e, int base
         const int g = base_g + e;
         const ncx::Expert& x = pack.experts[(size_t)g];
         const TierHome home = source_home(g);
-        const uint8_t* slab = home == HOME_PINNED ? tier.h_pin + tier.pin_off[(size_t)g] : home == HOME_PAGEABLE ? tier.h_pageable.data() + tier.pageable_off[(size_t)g] : pack.map + x.off;
+        const uint8_t* slab = home == HOME_PINNED ? tier.pin_ptr[(size_t)g] : home == HOME_PAGEABLE ? tier.h_pageable.data() + tier.pageable_off[(size_t)g] : pack.map + x.off;
         for (int p : by_e[(size_t)e]) {
             const size_t t = (size_t)(p / TOPK);
             if (!a.has[t]) {

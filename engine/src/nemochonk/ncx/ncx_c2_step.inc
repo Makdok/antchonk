@@ -51,6 +51,8 @@ struct Engine::C2Step {
 };
 
 bool Engine::c2_ready(int M) {
+    static bool refused = false;  // no pinned memory left for the step: the former path does without
+    if (refused) return false;
     static const bool wanted = !std::getenv("NCX_C2_STEP") || std::atoi(std::getenv("NCX_C2_STEP")) != 0;
     if (!wanted || !pack.is_gguf || tier.full || tier.direct_pin || peer || !cpool || !cpu_experts_on || !early_on || !d_tab_all || !stc || tier.nhot_active <= 0) return false;
     if (pp_on || img_active || prof || record_hist != (M > 1) || route_trace || tap_cb || sub_cb || !taps_dir.empty()) return false;
@@ -67,18 +69,26 @@ bool Engine::c2_ready(int M) {
     auto* c = new C2Step;
     for (size_t i = 0; i < L.size(); ++i) if (L[i].ffn == 2) c->moe.push_back((int)i);
     const size_t nm = c->moe.size();
+    ncx_launched("the memory of the step");
     auto host = [&](auto*& h, auto*& d, size_t n) {
         void* p = nullptr;
-        CK(cudaHostAlloc(&p, n * sizeof(*h), cudaHostAllocMapped));
+        if (refused || cudaHostAlloc(&p, n * sizeof(*h), cudaHostAllocMapped) != cudaSuccess) { (void)cudaGetLastError(); refused = true; return; }
         std::memset(p, 0, n * sizeof(*h));
         h = reinterpret_cast<std::remove_reference_t<decltype(h)>>(p);
-        CK(cudaHostGetDevicePointer(&p, p, 0));
+        if (cudaHostGetDevicePointer(&p, p, 0) != cudaSuccess) { (void)cudaGetLastError(); refused = true; return; }
         d = reinterpret_cast<std::remove_reference_t<decltype(d)>>(p);
     };
     host(c->in, c->d_in, 1);
     host(c->src, c->d_src, nm);
     host(c->pub, c->d_pub, nm);
     host(c->y, c->d_y, (size_t)ncx::c2::ROWS * TOPK * LAT);
+    if (refused) {
+        std::fprintf(stderr, "[c2] no pinned memory left for the step of the decode: the former path is used\n");
+        for (void* p : {(void*)c->in, (void*)c->src, (void*)c->pub, (void*)c->y}) if (p) (void)cudaFreeHost(p);
+        (void)cudaGetLastError();
+        delete c;
+        return false;
+    }
     CK(cudaMalloc(&c->dev, ncx::c2::ROWS * sizeof(ncx::c2::Dev)));
     if (ncx::c2::experts_on()) ncx::c2::experts_init(c->xw);
     c->on.assign(tier.res.size(), 0);
@@ -399,7 +409,7 @@ void Engine::c2_forward(const int* ids, int M) {
                 if (!tier.file_ready.empty()) tier.file_ready[(size_t)g] = 1;
             }
             ncx::NcxCpuExpertJob& j = c.jobs[nj];
-            j.slab = home == HOME_PINNED ? tier.h_pin + tier.pin_off[(size_t)g] : home == HOME_PAGEABLE ? tier.h_pageable.data() + tier.pageable_off[(size_t)g] : pack.map + x.off;
+            j.slab = home == HOME_PINNED ? tier.pin_ptr[(size_t)g] : home == HOME_PAGEABLE ? tier.h_pageable.data() + tier.pageable_off[(size_t)g] : pack.map + x.off;
             j.w2_ptr = home == HOME_PACK ? pack.map + x.w2_file_off : nullptr;
             j.w2off = h_tab_meta[(size_t)g].w2off;
             j.c1 = h_tab_meta[(size_t)g].c1;
