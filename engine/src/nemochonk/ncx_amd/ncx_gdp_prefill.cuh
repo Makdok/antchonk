@@ -1274,10 +1274,24 @@ __global__ void __launch_bounds__(128, 4) k_gdp_verify_ro(
     }
 }
 
+// AMD: the 25 MB of the states go past the cache of the card, which is kept for the drafter (ncx_r3_draft.hpp)
+#if defined(STRATA_USE_HIP)
+typedef float commit_f4 __attribute__((ext_vector_type(4)));
+__device__ __forceinline__ float4 commit_load4(const float4* p) {
+    const commit_f4 v = __builtin_nontemporal_load(reinterpret_cast<const commit_f4*>(p));
+    return make_float4(v.x, v.y, v.z, v.w);
+}
+__device__ __forceinline__ void commit_store4(float4* p, const float4& v) { __builtin_nontemporal_store(commit_f4{v.x, v.y, v.z, v.w}, reinterpret_cast<commit_f4*>(p)); }
+#else
+__device__ __forceinline__ float4 commit_load4(const float4* p) { return *p; }
+__device__ __forceinline__ void commit_store4(float4* p, const float4& v) { *p = v; }
+#endif
 // Single-launch race-free multi-layer commit: 1 CTA (256 threads = 8 warps) owns 1 entire (layer, head).
 // Each warp owns 8 dv rows (64 rows total), and the same CTA updates q/k/v_conv in-place with zero cross-CTA races.
 __global__ void __launch_bounds__(256, 2) k_gdp_commit(
-    const ncx::GdpCommitDesc* __restrict__ descs, int n_commit, int H, float decay_lower_bound) {
+    const ncx::GdpCommitDesc* __restrict__ descs, int n_commit_or, const uint32_t* n_commit_at, int H, float decay_lower_bound) {
+    const int n_commit = n_commit_at ? (int)*n_commit_at : n_commit_or;  // launched before the host knows the number: read on the card
+    if (n_commit <= 0) return;
     const int li = blockIdx.x / H;
     const int h = blockIdx.x - li * H;
     const ncx::GdpCommitDesc desc = descs[li];
@@ -1320,7 +1334,7 @@ __global__ void __launch_bounds__(256, 2) k_gdp_commit(
     float4* head_state4 = reinterpret_cast<float4*>(desc.ssm + (size_t)h * 64 * 128);
     float4 s[8];
     #pragma unroll
-    for (int r = 0; r < 8; ++r) s[r] = head_state4[(size_t)(dv0 + r) * 32 + lane];
+    for (int r = 0; r < 8; ++r) s[r] = commit_load4(head_state4 + (size_t)(dv0 + r) * 32 + lane);
 
     const float neg_exp_a = -fm_expf(desc.A_log[h]);
     const float bias_h = desc.dt_bias[h];
@@ -1380,7 +1394,7 @@ __global__ void __launch_bounds__(256, 2) k_gdp_commit(
     }
 
     #pragma unroll
-    for (int r = 0; r < 8; ++r) head_state4[(size_t)(dv0 + r) * 32 + lane] = s[r];
+    for (int r = 0; r < 8; ++r) commit_store4(head_state4 + (size_t)(dv0 + r) * 32 + lane, s[r]);
 
     if (tid < 128) {
         const int qc = h * 128 + tid;
@@ -1434,10 +1448,10 @@ static void launch_gdp_verify_ro_impl(const ncx::GdpCommitDesc& desc, const __nv
     k_gdp_onorm_gated_strided_exact<<<T * H, 64, 0, st>>>(d_o, desc.ver_fused, o_norm_w, d_onorm, H, eps);
 }
 
-static void launch_gdp_commit_impl(const ncx::GdpCommitDesc* d_descs, int n_layers, int n_commit,
+static void launch_gdp_commit_impl(const ncx::GdpCommitDesc* d_descs, int n_layers, int n_commit, const uint32_t* n_commit_at,
                                    int H, float decay_lower_bound, cudaStream_t st) {
-    if (n_layers <= 0 || n_commit <= 0) return;
-    k_gdp_commit<<<n_layers * H, 256, 0, st>>>(d_descs, n_commit, H, decay_lower_bound);
+    if (n_layers <= 0 || (!n_commit_at && n_commit <= 0)) return;
+    k_gdp_commit<<<n_layers * H, 256, 0, st>>>(d_descs, n_commit, n_commit_at, H, decay_lower_bound);
 }
 
 }  // namespace gdppp

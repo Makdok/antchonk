@@ -22,17 +22,19 @@ constexpr double TARGET_US = 1e6 / 3000;             // 3000 tokens/s for the wh
 constexpr double U = 0x1p-24;                        // errors are counted in U * sum |terms| of the exact result: a plain FP32 accumulation stays under 3
 constexpr double LIMIT = 16, LIMIT_ATTENTION = 256;  // 256 U = 2^-16: softmax weights carried as two BF16 pieces. A single piece gives 6000 and more
 constexpr double LIMIT_EXPERTS = 0.05;               // relative gap between the INT8 experts and FP32 ones: the INT8 recipe of the pack costs about 0.02 on random data
+constexpr double LIMIT_IQ = 0.01;                    // the same for the BF16 experts of the IQ* files
 constexpr size_t NEED_VRAM = (size_t)3 << 30;         // the test itself holds less than 2 GiB
 constexpr size_t GUARD = 4096;                       // bytes watched after an output
 constexpr int CONV_ELEMS = (DQ + DK + DV) * 3;       // GDP convolution state: q, k, v
 
-enum Step { SCORES, SELECTION, ATTENTION, RECURRENCE, GATE, EXPERTS, EXPERTS_IQ, STEPS };  // EXPERTS: Strata packs, EXPERTS_IQ: GGUF IQ* files. A model has one or the other
+enum Step { SCORES, SELECTION, ATTENTION, RECURRENCE, GATE, MATRICES, EXPERTS, EXPERTS_IQ, STEPS };  // EXPERTS: Strata packs, EXPERTS_IQ: GGUF IQ* files. A model has one or the other
 struct StepInfo { const char *name, *key, *undo; int layers; };  // printed name, JSON name, variable that brings the shipped kernel back, layers of the model that run it
 static const StepInfo INFO[STEPS] = {{"DSA key scores", "scores", "NCX_R3_DSA=0", 8},
                                      {"DSA key choice", "selection", "NCX_R3_TOPK=0", 8},
                                      {"Attention", "attention", "NCX_R3_MQA=0", 8},
                                      {"GDP recurrence", "recurrence", "NCX_GDP_SCAN=2", 32},
                                      {"Router gate", "gate", "NCX_R3_GATE=0", 28},
+                                     {"BF16 matrices", "matrices", "NCX_R3_GEMM=0", 32},  // timed on the largest, the input of the recurrence
                                      {"Experts", "experts", "NCX_R3_EXPERTS=0", 28},
                                      {"Experts, IQ* file", "experts_iq", "NCX_R3_IQ=0", 28}};
 
@@ -657,6 +659,91 @@ struct Gate {  // router gate of one MoE layer, then its choice of 10 experts
         return false;
     }
 };
+struct Matrices {  // the other products of a read: N rows of K values, the result in BF16
+    std::vector<uint16_t> hx, hw;
+    Buf<uint16_t> x, w, y, sliced;
+    cublasHandle_t cb;
+    static int rows(const Data& d) { return d.small ? 600 : GDP_FUSED; }
+    explicit Matrices(Data& d) : hx(normals((size_t)d.tmax * H, 1, d.rng)), hw(normals((size_t)rows(d) * H, 0.05, d.rng)), x(hx), w(hw), y((size_t)d.tmax * rows(d)), sliced((size_t)ncx::sliced_rows(rows(d)) * H) {
+        if (cublasCreate(&cb) != CUBLAS_STATUS_SUCCESS) stop(1, "TEST STOPPED. hipBLAS does not start.");
+    }
+    ~Matrices() { cublasDestroy(cb); }
+    bool launch(const Data& d, bool r3, int T, int N, int K, int from = 0) const {  // rows from .. from + T - 1
+        ncx::r3_switch.gemm = r3;
+        bf16 *in = x.bf((size_t)from * K), *out = y.bf((size_t)from * N);
+        if (ncx::launch_gemm_bf16(in, w.bf(), out, T, N, K, d.st)) return true;
+        nc_bf16_linear(cb, in, w.bf(), out, T, N, K, d.st, nullptr);
+        (void)cudaGetLastError();
+        return false;
+    }
+    bool launch_sliced(const Data& d, int T, int N, int K) const {  // the weights in slices, laid out in two times
+        ncx::r3_switch.gemm = 1;
+        const int first = N / 3;
+        return ncx::gemm_slices_on(x.bf(), T, N, K) && (first == 0 || ncx::launch_decode_slices(-1, w.bf(), first, K, 0, sliced.bf(), d.st)) &&
+               ncx::launch_decode_slices(-1, w.bf((size_t)first * K), N - first, K, first, sliced.bf(), d.st) && ncx::launch_gemm_slices(x.bf(), sliced.bf(), y.bf(), T, N, K, d.st);
+    }
+};
+static void matrix_case(const Data& d, const Matrices& p, int T, int N, int K) {
+    begin(MATRICES, txt("%d x %d, %d tokens", N, K, T));
+    const size_t cells = (size_t)T * N;
+    size_t spill = 0, unseen = 0;
+    auto run = [&](bool r3, int cut, size_t& out, bool& ran) {  // in one launch, or in two
+        p.y.arm(cells);
+        ran = p.launch(d, r3, T - cut, N, K, cut);
+        if (cut) ran &= p.launch(d, r3, cut, N, K);
+        sync("matrix product");
+        return p.y.down(cells, out);
+    };
+    bool ran = false, again = false, none = false;
+    const std::vector<uint16_t> b = run(true, 0, spill, ran);
+    if (T == d.tmax) ++rep.full[MATRICES][ran];
+    if (!ran) return end_absent();
+    const bool same = same_bits(b, run(true, T >= 32 ? T / 3 : 0, spill, again));  // other tiles, other neighbours: same bits
+    p.y.arm(cells);
+    p.sliced.arm((size_t)ncx::sliced_rows(N) * K);
+    const bool slices = p.launch_sliced(d, T, N, K);
+    sync("matrix product with the weights in slices");
+    spill += p.sliced.edges((size_t)ncx::sliced_rows(N) * K);
+    const bool same_slices = slices && same_bits(b, p.y.down(cells, spill));
+    const std::vector<uint16_t> a = run(false, 0, unseen, none);
+    std::vector<int> columns = some_rows(N);
+    for (int n = 2; n < N; n += N > 1000 ? 13 : 1) columns.push_back(n);
+    Gap ga, gb;
+    double mag;
+    for (int t : some_rows(T))
+        for (int n : columns) {
+            const double r = dot(&p.hx[(size_t)t * K], &p.hw[(size_t)n * K], K, mag);
+            ga.add(bf2f_host(a[(size_t)t * N + n]), r, mag, true);
+            gb.add(bf2f_host(b[(size_t)t * N + n]), r, mag, true);
+        }
+    std::vector<std::string> faults;
+    if (!(gb.worst <= LIMIT)) faults.push_back("too far from the exact result");
+    if (spill) faults.push_back(txt("%zu bytes changed outside the result", spill));
+    if (!again || !same) faults.push_back("the result depends on the number of rows of the launch");
+    if (!same_slices) faults.push_back(slices ? "the result depends on the layout of the weights" : "the product with the weights in slices did not run");
+    end_checked(faults, gap_text(ga, gb, LIMIT), gap_json(T, 0, ga, gb, LIMIT) + txt(", \"rows\": %d, \"columns\": %d, \"outside\": %zu", N, K, spill));
+}
+static void slices_case(Data& d) {  // the decoder of the matrices of the file, straight into slices or row after row
+    constexpr int FIRST = 31, LAST = 40, ROWS = 300, COLS = 768, AT = 100;  // IQ1_S to Q8_0
+    begin(MATRICES, txt("%d x %d, every format decoded into slices", ROWS, COLS));
+    const size_t cells = (size_t)ncx::sliced_rows(AT + ROWS) * COLS;
+    const Buf<uint8_t> src((size_t)ROWS * COLS * 2);
+    const Buf<uint16_t> rows((size_t)ROWS * COLS), a(cells), b(cells);
+    std::vector<std::string> faults;
+    for (int code = FIRST; code <= LAST; ++code) {
+        std::vector<uint8_t> h((size_t)ncx::matrix_bytes(code, ROWS, COLS));
+        for (uint8_t& v : h) v = (uint8_t)d.rng.below(256);
+        src.up(h.data(), h.size());
+        a.arm(cells);
+        b.arm(cells);
+        ncx::launch_decode_bf16(code, src.at(), ROWS, COLS, false, nullptr, rows.bf(), d.st);
+        const bool ran = ncx::launch_decode_slices(-1, rows.bf(), ROWS, COLS, AT, a.bf(), d.st) && ncx::launch_decode_slices(code, src.at(), ROWS, COLS, AT, b.bf(), d.st);
+        sync("decoding into slices");
+        size_t spill = 0;
+        if (!ran || !same_bits(a.down(cells, spill), b.down(cells, spill)) || spill) faults.push_back(txt("format %d", code));
+    }
+    end_checked(faults, "same bits in both layouts", "");
+}
 static void gate_case(const Data& d, const Gate& g, int T) {
     begin(GATE, txt("%d tokens", T));
     const size_t cells = (size_t)T * NEXP;
@@ -889,23 +976,24 @@ struct IqExperts {  // the routed experts of one MoE layer of a GGUF IQ* file, o
         static const char* const n[FORMATS] = {"IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S"};
         return n[code - FIRST];
     }
-    struct Sub { int first, n; };
-    int kinds, group, staged;                // different experts; experts converted at a time; staging groups, which bring half of the experts
+    int kinds, group, staged;                // different experts; experts of a sub-group at most; staging groups, which bring half of the experts
     int c1 = 0, c2 = 0;                      // formats of the two matrices
     std::vector<int> present;                // experts that the tokens ask for
-    std::vector<int32_t> h_ids, h_place;
-    std::vector<Sub> subs;
+    std::vector<int32_t> h_ids;
+    std::vector<int16_t> who;                // the experts in the order of the sub-groups
+    std::vector<ncx::R3qSub> subs;
+    std::vector<ncx::R3qLot> lots;
     std::vector<std::vector<int>> parts;     // experts of each launch of the shipped kernels: residents, then the staging groups
     std::vector<ncx::ExpDesc> h_tab, h_list;
-    std::vector<int2> h_ranges;
-    Buf<uint8_t> weights, conv;              // conv: converted experts, then the INT8 latents
+    Buf<uint8_t> weights;
     Buf<uint16_t> z;
-    Buf<int32_t> ids, place, order;
+    Buf<int32_t> ids, order, rank;
     Buf<ncx::ExpDesc> tab, list;             // tab: all the experts, then each part alone
     Buf<int4> items;
-    Buf<int2> ranges;
+    int32_t *h_plan = nullptr, *d_plan = nullptr;  // mapped: the pairs of each expert, then what r3q_plan() makes of them
+    std::vector<float> h_wts;
     Buf<float> wts, h, y, as, acc;
-    Buf<int8_t> aq;
+    Buf<int8_t> aq;                          // activations: INT8 for the shipped kernels, BF16 for the new one
 
     static size_t bytes(int code) { return (size_t)LAT * IDIM / 256 * BLOCK[code - FIRST]; }
     static constexpr size_t ROOM = (2 * (size_t)LAT * IDIM / 256 * 110 + 64 + 255) & ~(size_t)255;
@@ -918,10 +1006,10 @@ struct IqExperts {  // the routed experts of one MoE layer of a GGUF IQ* file, o
         }
     }
     explicit IqExperts(Data& d)
-        : kinds(d.small ? 5 : 61), group(d.small ? 5 : 64), staged(d.small ? 2 : 8), h_ids((size_t)d.tmax * TOPK), h_place(NEXP, 0), h_tab((size_t)(2 + staged) * NEXP), h_ranges((size_t)CHUNKS * 3 * ncx::R3Q_SUBS),
-          weights((size_t)kinds * ROOM), conv((size_t)group * ncx::R3Q_EXPERT + (size_t)d.tmax * ncx::R3Q_ZQ), z(normals((size_t)d.tmax * LAT, 1, d.rng)), ids(h_ids.size()), place(NEXP), order(h_ids.size()),
-          tab(h_tab.size()), list(NEXP), items((size_t)CHUNKS * ncx::r3q_items(d.tmax * TOPK)), ranges(h_ranges.size()), wts(h_ids.size()), h(h_ids.size() * IDIM), y(h_ids.size() * LAT),
-          as(h_ids.size() * (IDIM / 128)), acc((size_t)d.tmax * LAT), aq(h_ids.size() * IDIM) {
+        : kinds(d.small ? 5 : 61), group(d.small ? 5 : 64), staged(d.small ? 2 : 8), h_ids((size_t)d.tmax * TOPK), h_tab((size_t)(2 + staged) * NEXP),
+          weights((size_t)kinds * ROOM), z(normals((size_t)d.tmax * LAT, 1, d.rng)), ids(h_ids.size()), order(h_ids.size()), rank(h_ids.size()),
+          tab(h_tab.size()), list(NEXP), items((size_t)ncx::r3q_items(d.tmax * TOPK)), h_wts(h_ids.size()), wts(h_ids.size()), h(std::max<size_t>(h_ids.size(), LAT) * IDIM),
+          y(h_ids.size() * LAT), as(h_ids.size() * (IDIM / 128)), acc((size_t)d.tmax * LAT), aq(h_ids.size() * IDIM * 2) {
         const int used = d.small ? 24 : NEXP;  // with a popularity in 1 / (rank + flat), as in Experts
         const double flat = d.small ? 1 : 20;
         auto expert = [](int rank) { return (rank * 197 + 31) % NEXP; };
@@ -933,9 +1021,8 @@ struct IqExperts {  // the routed experts of one MoE layer of a GGUF IQ* file, o
                 while (std::find(row, row + i, row[i]) != row + i);
             }
         ids.up(h_ids.data(), h_ids.size());
-        std::vector<float> w(h_ids.size());
-        for (float& v : w) v = (float)(1 + d.rng.below(1000)) * 1e-3f;
-        wts.up(w.data(), w.size());
+        for (float& v : h_wts) v = (float)(1 + d.rng.below(1000)) * 1e-3f;
+        wts.up(h_wts.data(), h_wts.size());
         const std::vector<uint16_t> zero(LAT, 0);
         z.up(zero.data(), 128, 3 * LAT + 256);  // a block of zeros, then a token of zeros: the scale of the INT8 values is 0
         z.up(zero.data(), LAT, 5 * LAT);
@@ -943,15 +1030,19 @@ struct IqExperts {  // the routed experts of one MoE layer of a GGUF IQ* file, o
         for (int i = 0; i < used; ++i) parts[i % 2 ? (size_t)(1 + i / 2 % staged) : 0].push_back(present[(size_t)i]);
         for (const std::vector<int>& p : parts)
             for (int i = 0; i < (int)p.size(); i += group) {
-                const Sub sub{(int)h_list.size(), std::min(group, (int)p.size() - i)};
+                const ncx::R3qSub sub{(int)h_list.size(), std::min(group, (int)p.size() - i), -1};
                 for (int j = 0; j < sub.n; ++j) {
-                    h_place[(size_t)p[(size_t)(i + j)]] = (int32_t)subs.size() << 8 | j;
+                    who.push_back((int16_t)p[(size_t)(i + j)]);
                     h_list.push_back(ncx::ExpDesc{weights.at((size_t)(p[(size_t)(i + j)] % kinds) * ROOM), 0, 0, 0, 0});
                 }
                 subs.push_back(sub);
             }
-        place.up(h_place.data(), h_place.size());
+        void* dev = nullptr;
+        ok(cudaHostAlloc((void**)&h_plan, 8 * NEXP * sizeof(int32_t) + (size_t)ncx::r3q_items(d.tmax * TOPK) * sizeof(int4), cudaHostAllocMapped), "memory allocation");
+        ok(cudaHostGetDevicePointer(&dev, h_plan, 0), "memory allocation");
+        d_plan = static_cast<int32_t*>(dev);
     }
+    ~IqExperts() { (void)cudaFreeHost(h_plan); }
     void formats(Data& d, int a, int b) {
         c1 = a;
         c2 = b;
@@ -989,68 +1080,122 @@ struct IqExperts {  // the routed experts of one MoE layer of a GGUF IQ* file, o
             }
         ncx::set_gguf_iq_experts(false);
     }
-    bool fresh(const Data& d, int T, int C, int times = 1) {  // false: not on this card
+    struct Fp32 { std::vector<float> w1, w2; };
+    Fp32 fp32(const Data& d, int e) const {  // the weights of an expert, by the decoder of the other matrices
+        const ncx::ExpDesc& x = h_tab[(size_t)e];
+        auto matrix = [&](int code, const uint8_t* src, int rows, int cols) {
+            ncx::launch_decode_f32(code, src, rows, cols, false, nullptr, h.at(), d.st);
+            sync("decoding of an expert");
+            return h.down((size_t)rows * cols);
+        };
+        return {matrix(c1, x.base, IDIM, LAT), matrix(c2, x.base + x.w2off, LAT, IDIM)};
+    }
+    static std::vector<double> exact(const Fp32& w, const uint16_t* z) {  // the output of a pair
+        std::vector<double> x(LAT), a(IDIM), r(LAT);
+        for (int k = 0; k < LAT; ++k) x[(size_t)k] = bf2f_host(z[k]);
+        for (int i = 0; i < IDIM; ++i) {
+            double s = 0;
+            for (int k = 0; k < LAT; ++k) s += w.w1[(size_t)i * LAT + k] * x[(size_t)k];
+            const double c = std::max(0.0, CLAMP * std::tanh(s / CLAMP));
+            a[(size_t)i] = c * c;
+        }
+        for (int i = 0; i < LAT; ++i)
+            for (int k = 0; k < IDIM; ++k) r[(size_t)i] += w.w2[(size_t)i * IDIM + k] * a[(size_t)k];
+        return r;
+    }
+    // C: the tokens whose pairs fill a lot. Each lot has its rows in aq and y for itself, so that all the outputs can be read at the end. in_place: as in Engine::r3iq_group(), the
+    // lots take the same rows of aq one after the other
+    bool fresh(const Data& d, int T, int C, int times = 1, bool in_place = false) {  // false: not on this card
         ncx::r3_switch.iq = 1;
         if (!ncx::r3q_on()) return false;
-        const int S = (T + C - 1) / C, per = ncx::r3q_items(C * TOPK), rows = 3 * ncx::R3Q_SUBS;
-        int8_t* const zq = reinterpret_cast<int8_t*>(conv.at((size_t)group * ncx::R3Q_EXPERT));
-        ncx::launch_r3q_lists(ids.at(), place.at(), C * TOPK, T * TOPK, (int)subs.size(), order.at(), items.at(), ranges.at(), d.st);
-        ok(cudaMemsetAsync(acc.at(), 0, (size_t)T * LAT * sizeof(float), d.st), "preparation");
-        ncx::launch_r3q_latents(z.bf(), T, zq, d.st);
-        ok(cudaMemcpy(h_ranges.data(), ranges.at(), (size_t)S * rows * sizeof(int2), cudaMemcpyDeviceToHost), "copy from the card");
-        for (int s = 0; s < (int)subs.size(); ++s) {
-            ncx::launch_r3q_convert(list.at((size_t)subs[(size_t)s].first), subs[(size_t)s].n, c1, c2, conv.at(), d.st);
-            for (int c = 0; c < S * times; ++c) {
-                const int2* const range = &h_ranges[(size_t)(c % S) * rows + 3 * (size_t)s];
-                const size_t off = (size_t)(c % S) * C, p = off * TOPK;
-                if (range[0].y + range[1].y + range[2].y == 0) continue;
-                ncx::launch_r3q_pairs(conv.at(), c1, c2, items.at((size_t)(c % S) * per), range, order.at(p), zq + off * ncx::R3Q_ZQ, TOPK, CLAMP, aq.at(p * IDIM), as.at(p * (IDIM / 128)), y.at(p * LAT), d.st);
-                ncx::launch_r3q_combine(place.at(), s, ids.at(p), y.at(p * LAT), wts.at(p), std::min(C, T - (int)off), acc.at(off * LAT), d.st);
+        ncx::launch_r3q_count(ids.at(), T * TOPK, d_plan, d.st);
+        ok(cudaStreamSynchronize(d.st), "wait for the card");
+        const int n_items = ncx::r3q_plan(h_plan, who.data(), subs, C * TOPK, h_plan + 4 * NEXP, lots);
+        ncx::launch_r3q_order(ids.at(), T * TOPK, d_plan + 4 * NEXP, n_items, order.at(), rank.at(), items.at(), d.st);
+        for (size_t l = 0; l < lots.size(); ++l) {
+            const ncx::R3qLot& x = lots[l];
+            const size_t p = (size_t)x.first;
+            for (int i = 0; i < times; ++i) {
+                ncx::launch_r3q_pairs(list.at(), c1, c2, items.at(), x.range, order.at(), z.bf(), CLAMP, reinterpret_cast<bf16*>(aq.at(in_place ? 0 : p * IDIM * 2)), in_place ? y.at() : y.at(p * LAT), in_place, d.st);
+                if (!in_place) ncx::launch_r3q_combine(rank.at(), x, y.at(p * LAT), wts.at(), T, l == 0 && i == 0, acc.at(), d.st);
             }
         }
         return true;
     }
 };
 static void iq_case(Data& d, IqExperts& x, int T, int C, int a, int b) {
-    begin(EXPERTS_IQ, txt("%d tokens, %s then %s%s", T, IqExperts::name(a), IqExperts::name(b), C < T ? txt(", chunks of %d", C).c_str() : ""));
+    begin(EXPERTS_IQ, txt("%d tokens, %s then %s%s", T, IqExperts::name(a), IqExperts::name(b), C < T ? txt(", lots of %d pairs", C * TOPK).c_str() : ""));
     x.formats(d, a, b);
     const size_t pairs = (size_t)T * TOPK;
     struct Out { std::vector<float> y, acc; };
     size_t spill[2] = {};
     bool ran = false;
-    auto run = [&](bool r3) {
+    auto run = [&](bool r3, bool in_place = false) {
+        const size_t room = in_place ? (size_t)C * TOPK : pairs;  // rows of aq
         x.y.arm(pairs * LAT);
         x.acc.arm((size_t)T * LAT);
-        x.aq.arm(pairs * IDIM);
+        x.aq.arm(room * IDIM * 2);
         x.as.arm(pairs * (IDIM / 128));
         x.order.arm(pairs);
-        x.conv.arm((size_t)x.group * ncx::R3Q_EXPERT + (size_t)T * ncx::R3Q_ZQ);
-        if (r3) ran = x.fresh(d, T, C);
+        x.rank.arm(pairs);
+        if (r3) ran = x.fresh(d, T, C, 1, in_place);
         else x.shipped(d, T, false);
         sync("experts");
-        spill[r3] += x.aq.edges(pairs * IDIM) + x.as.edges(pairs * (IDIM / 128)) + x.order.edges(pairs) + x.conv.edges((size_t)x.group * ncx::R3Q_EXPERT + (size_t)T * ncx::R3Q_ZQ);
+        spill[r3] += x.aq.edges(room * IDIM * 2) + x.as.edges(pairs * (IDIM / 128)) + x.order.edges(pairs) + x.rank.edges(pairs);
         Out o;
         o.y = x.y.down(pairs * LAT, spill[r3]);
+        if (r3 && ran && !in_place) {  // the outputs are in the order of the experts
+            const std::vector<int32_t> rank = x.rank.down(pairs);
+            std::vector<float> y(o.y.size());
+            for (size_t p = 0; p < pairs; ++p) std::copy_n(o.y.begin() + (ptrdiff_t)rank[p] * LAT, LAT, y.begin() + (ptrdiff_t)(p * LAT));
+            o.y.swap(y);
+        }
         o.acc = x.acc.down((size_t)T * LAT, spill[r3]);
         return o;
     };
     const Out n = run(true);
     if (T == d.tmax) ++rep.full[EXPERTS_IQ][ran];
     if (!ran) return end_absent();
-    const Out o = run(false), again = run(true);
-    size_t apart = 0, zeros = 0;
-    for (size_t i = 0; i < n.y.size(); ++i) { apart += std::memcmp(&n.y[i], &o.y[i], 4) != 0 || !std::isfinite(n.y[i]); zeros += n.y[i] == 0; }
+    const Out o = run(false), again = run(true), placed = run(true, true);
+    size_t zeros = 0, apart = 0;  // apart: pairs that are not those of the shipped kernel
+    for (float v : n.y) zeros += v == 0;
+    for (size_t p = 0; p < pairs; ++p) {
+        Gap g;
+        for (size_t i = p * LAT; i < (p + 1) * LAT; ++i) g.add(n.y[i], o.y[i], 1, false);
+        apart += !(g.rms() < LIMIT_EXPERTS);  // a pair that was never written is NaN
+    }
+    Gap g[2];  // shipped, new: some pairs of a few experts, from the most asked for to the last, against the FP32 result
+    const std::vector<uint16_t> z = x.z.down((size_t)T * LAT);
+    for (size_t k : {(size_t)0, (size_t)3, x.present.size() / 8, x.present.size() / 4, x.present.size() / 2, x.present.size() - 1}) {
+        const int e = x.present[k];
+        const IqExperts::Fp32 w = x.fp32(d, e);
+        for (size_t p = 0, seen = 0; p < pairs && seen < 5; ++p) {
+            if (x.h_ids[p] != e) continue;
+            ++seen;
+            const std::vector<double> y = IqExperts::exact(w, &z[p / TOPK * LAT]);
+            for (size_t i = 0; i < LAT; ++i) { g[0].add(o.y[p * LAT + i], y[i], 1, false); g[1].add(n.y[p * LAT + i], y[i], 1, false); }
+        }
+    }
     double top = 0, gap = 0;
-    for (size_t i = 0; i < n.acc.size(); ++i) { top = std::max(top, std::fabs((double)o.acc[i])); gap = std::max(gap, std::fabs((double)n.acc[i] - o.acc[i])); }
+    for (size_t t = 0; t < (size_t)T; ++t)
+        for (size_t i = 0; i < LAT; ++i) {
+            double s = 0;
+            for (size_t k = 0; k < TOPK; ++k) s += (double)n.y[(t * TOPK + k) * LAT + i] * x.h_wts[t * TOPK + k];
+            const double off = std::fabs(n.acc[t * LAT + i] - s);
+            top = std::max(top, std::fabs(s));
+            gap = std::isfinite(off) ? std::max(gap, off) : INFINITY;
+        }
     gap = std::isfinite(gap) && top > 0 ? gap / top : INFINITY;
     std::vector<std::string> faults;
-    if (apart) faults.push_back(txt("%zu values differ from the shipped kernel", apart));
+    if (!(g[1].rms() <= LIMIT_IQ)) faults.push_back("too far from the 32-bit result");
+    if (apart) faults.push_back(txt("%zu pairs differ from the shipped kernel", apart));
     if (zeros > n.y.size() / 4) faults.push_back("the outputs are zeros");
     if (!(gap < 1e-6)) faults.push_back("the experts of a token are not added up right");
     if (spill[1]) faults.push_back(txt("%zu bytes changed outside the result", spill[1]));
     if (!(same_bits(n.y, again.y) && same_bits(n.acc, again.acc))) faults.push_back("two runs give different results");
-    end_checked(faults, (faults.empty() ? "same bits as the shipped kernel, " : "") + ("gap of the sums " + num(gap)),
-                txt(", \"tokens\": %d, \"different_values\": %zu, \"outside\": %zu", T, apart, spill[1]) + ", \"gap_sums\": " + js(gap));
+    if (!same_bits(n.y, placed.y)) faults.push_back("some results are not at the place of their pairs");
+    end_checked(faults, "gap with the 32-bit result " + num(100 * g[1].rms(), 2) + " % (limit " + num(100 * LIMIT_IQ, 0) + " %, shipped kernel " + num(100 * g[0].rms(), 2) + " %)",
+                txt(", \"tokens\": %d, \"different_pairs\": %zu, \"outside\": %zu", T, apart, spill[1]) + ", \"gap_sums\": " + js(gap) + ", \"rms_shipped\": " + js(g[0].rms()) + ", \"rms_new\": " + js(g[1].rms()));
 }
 
 static void correctness(Data& d) {
@@ -1075,6 +1220,14 @@ static void correctness(Data& d) {
         for (int T : d.small ? std::vector<int>{9, 40} : std::vector<int>{9, 16, 37, 500, 4096}) gate_case(d, g, T);
     }
     {
+        struct Size { int T, N, K; };
+        const Matrices p(d);
+        for (const Size& s : d.small ? std::vector<Size>{{9, 600, 3072}, {40, 100, 768}}
+                                     : std::vector<Size>{{9, 256, 3072}, {65, 3072, 768}, {100, 4, 3072}, {333, 3072, 1536}, {1000, 3072, 12288}, {1100, 4096, 3072}, {3001, 3072, 4096}, {4096, 768, 3072}, {4096, GDP_FUSED, 3072}})
+            matrix_case(d, p, s.T, s.N, s.K);
+        slices_case(d);
+    }
+    {
         Experts x(d);
         if (!d.small) experts_case(d, x, 33, Experts::EVERY_FORMAT, false);
         experts_case(d, x, d.small ? 33 : 500, Experts::EVERY_FORMAT, true);
@@ -1085,7 +1238,7 @@ static void correctness(Data& d) {
     }
     IqExperts x(d);
     for (int f = 0; f < IqExperts::FORMATS; ++f) iq_case(d, x, d.tmax, d.tmax, IqExperts::FIRST + f, IqExperts::FIRST + (f + 1) % IqExperts::FORMATS);  // every format in both matrices
-    iq_case(d, x, d.small ? 37 : 3001, d.small ? 17 : 1024, IqExperts::IQ3_S, IqExperts::IQ3_XXS);  // three chunks, the last one shorter
+    iq_case(d, x, d.small ? 37 : 3001, d.small ? 17 : 32, IqExperts::IQ3_S, IqExperts::IQ3_XXS);  // small lots: at full size, the experts most asked for go in by quarters
 }
 
 // ---- speed ----
@@ -1179,6 +1332,16 @@ static void speed(Data& d) {
         bool ran = false;
         table[0][GATE] = measure(d, GATE, 0, ran, {[&] { g.launch(d, false, T); }, [&] { ran = g.launch(d, true, T); }});
     }
+    {
+        const Matrices p(d);
+        const int N = Matrices::rows(d);
+        const bool sliced = p.launch_sliced(d, T, N, H);  // lays the weights out too: a read does it once per matrix
+        bool ran = false;
+        table[0][MATRICES] = measure(d, MATRICES, 0, ran,
+                                     {[&] { p.launch(d, false, T, N, H); },
+                                      [&] { ncx::r3_switch.gemm = 1; ran = sliced ? ncx::launch_gemm_slices(p.x.bf(), p.sliced.bf(), p.y.bf(), T, N, H, d.st) : p.launch(d, true, T, N, H); },
+                                      [&] { p.launch(d, true, T, N, H); }}, nullptr, {{"new_by_rows", "new kernel, weights left in rows"}});
+    }
     {   // as prefill_super() does while the experts do not all fit in VRAM: several launches per layer, each with every pair and a part of the experts
         const Experts x(d);
         bool ran = true;  // by every launch
@@ -1189,7 +1352,7 @@ static void speed(Data& d) {
         table[0][EXPERTS] = measure(d, EXPERTS, 0, ran, {[&] { lot(false, true); }, [&] { lot(true, true); }, [&] { lot(false, false); }, [&] { lot(true, false); }}, nullptr,
                                     {{"shipped_one_launch", "all the experts in VRAM, shipped kernel"}, {"new_one_launch", "all the experts in VRAM, new kernel"}});
     }
-    {   // the most common formats of the IQ3_S file on a 24 GB card: 256 experts in VRAM, then 8 groups that arrive one after the other. They are converted once for all the chunks of a read
+    {   // the most common formats of the IQ3_S file on a 24 GB card: 256 experts in VRAM, then 8 groups that arrive one after the other
         IqExperts x(d);
         x.formats(d, IqExperts::IQ3_S, IqExperts::IQ3_XXS);
         bool ran = true;
@@ -1203,7 +1366,7 @@ static void speed(Data& d) {
     for (int s = 0; s < STEPS; ++s) {
         std::printf("\n%s", pad(txt("  %s (%d layers)", INFO[s].name, INFO[s].layers), 34).c_str());
         for (size_t e = 0; e < ends.size(); ++e) {
-            const Speed& v = table[s < RECURRENCE ? e : 0][s];  // the recurrence, the gate and the experts cost the same at every position
+            const Speed& v = table[s < RECURRENCE ? e : 0][s];  // the recurrence, the matrices and the experts cost the same at every position
             for (int i = 0; i < 2; ++i) {
                 if (s != EXPERTS_IQ) total[e][0][i] += v.us[i];
                 if (s != EXPERTS) total[e][1][i] += v.us[i];

@@ -1,10 +1,12 @@
 // ncx_r3_dsa.cuh - DSA indexer scores and selection for RDNA3 (gfx11, wave32). Empty bodies on every other card.
 //   Scores: BF16 WMMA. The keys stay in the registers of the waves and the queries stay in the LDS: half an LDS fragment per product, one barrier per block.
 //   Selection: one row per block, read once into the registers. The smallest score to keep is found by bisection, then the indices are written in order.
+//   Beyond 131,072 keys: both by segments, then the best of all the segments.
 //   NCX_R3_DSA=0 / NCX_R3_TOPK=0 go back to the shipped kernels, NCX_R3_SCORE_MIB sets the size of the score buffer.
 #pragma once
 #include <climits>
 #include "ncx_r3_common.cuh"
+#include "ncx_r3_wait.cuh"
 
 namespace ncx {
 namespace r3dsa {
@@ -129,6 +131,13 @@ constexpr int K_CHUNK = K_THREADS * 8;                 // keys of the row for 8 
 
 #if STRATA_HIP_UNSLOTH_WMMA_GFX11
 __device__ __forceinline__ unsigned lanes(bool p) { return __builtin_amdgcn_ballot_w32(p); }  // bit l = p of lane l, in a scalar register
+__device__ __forceinline__ bool mine(unsigned x) {  // the other way: bit l of a scalar register, for lane l. The compiler of the HIP SDK 7.2 for Windows has no builtin for it
+#if __has_builtin(__builtin_amdgcn_inverse_ballot_w32)
+    return __builtin_amdgcn_inverse_ballot_w32(x);
+#else
+    return (x >> (threadIdx.x & 31)) & 1u;
+#endif
+}
 
 // Keys of the wave at or above v. The order is that of k_topk_det_fast: the bits of the float as a signed integer, with the 31 low bits of a negative
 // float inverted. It is total, NaN included. The keys keep their raw bits, only v is converted: one compare per key.
@@ -152,16 +161,18 @@ __device__ __forceinline__ void ranks(const unsigned (&x)[8], unsigned& base, un
     #pragma unroll
     for (int m = 0; m < 8; ++m) { p = __builtin_amdgcn_mbcnt_lo(x[m], p); base += __popc(x[m]); }
     #pragma unroll
-    for (int m = 0; m < 8; ++m) { r[m] = p; p += __builtin_amdgcn_inverse_ballot_w32(x[m]); }
+    for (int m = 0; m < 8; ++m) { r[m] = p; p += mine(x[m]); }
 }
 #endif
 
 // Grid: one block per row, of at most CHUNKS * K_CHUNK keys. Wave w holds the keys w * CHUNKS * 256 and up, 256 per chunk.
+// keys: no row has more. step: from one row of topk_out to the next. best: the scores of the chosen keys, laid out like topk_out; nullptr: not wanted.
 template <int CHUNKS>
-__global__ void __launch_bounds__(K_THREADS) k_r3_dsa_topk(const float* __restrict__ scores, int stride, int32_t* __restrict__ topk_out, int pos_start, int topk) {
+__global__ void __launch_bounds__(K_THREADS) k_r3_dsa_topk(const float* __restrict__ scores, int stride, int32_t* __restrict__ topk_out, int pos_start, int topk, int keys, int step,
+                                                           unsigned* __restrict__ best) {
 #if STRATA_HIP_UNSLOTH_WMMA_GFX11
-    const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, n = pos_start + t + 1;
-    int32_t* dst = topk_out + (size_t)t * topk;
+    const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, n = min(pos_start + t + 1, keys);
+    int32_t* dst = topk_out + (size_t)t * step;
     if (n <= topk) {
         for (int i = tid; i < topk; i += K_THREADS) dst[i] = i < n ? i : -1;
         return;
@@ -225,10 +236,13 @@ __global__ void __launch_bounds__(K_THREADS) k_r3_dsa_topk(const float* __restri
         ranks(x, out, r);
         #pragma unroll
         for (int m = 0; m < 8; ++m)
-            if (__builtin_amdgcn_inverse_ballot_w32(x[m])) dst[r[m]] = min(j, n - 8) + m;
+            if (mine(x[m])) {
+                dst[r[m]] = min(j, n - 8) + m;
+                if (best != nullptr) best[(size_t)t * step + r[m]] = k[c * 8 + m];
+            }
     }
 #else
-    (void)scores; (void)stride; (void)topk_out; (void)pos_start; (void)topk;
+    (void)scores; (void)stride; (void)topk_out; (void)pos_start; (void)topk; (void)keys; (void)step; (void)best;
 #endif
 }
 
@@ -238,11 +252,51 @@ static bool launch_topk(const float* scores, int stride, int32_t* topk_out, int 
     // topk >= 8: the keys are read 8 at a time, never past the end of a row
     if (T <= 0 || T > 65535 || pos_start < 0 || pos_start > 16 * K_CHUNK - T || topk < 8 || !r3::wanted(r3_switch.topk, env) || !r3::may_launch()) return false;
     const int keys = pos_start + T;  // of the longest row
-    if (keys <= 2 * K_CHUNK) k_r3_dsa_topk<2><<<T, K_THREADS, 0, st>>>(scores, stride, topk_out, pos_start, topk);
-    else if (keys <= 4 * K_CHUNK) k_r3_dsa_topk<4><<<T, K_THREADS, 0, st>>>(scores, stride, topk_out, pos_start, topk);
-    else if (keys <= 8 * K_CHUNK) k_r3_dsa_topk<8><<<T, K_THREADS, 0, st>>>(scores, stride, topk_out, pos_start, topk);
-    else k_r3_dsa_topk<16><<<T, K_THREADS, 0, st>>>(scores, stride, topk_out, pos_start, topk);
+    auto* k = keys <= 2 * K_CHUNK ? &k_r3_dsa_topk<2> : keys <= 4 * K_CHUNK ? &k_r3_dsa_topk<4> : keys <= 8 * K_CHUNK ? &k_r3_dsa_topk<8> : &k_r3_dsa_topk<16>;
+    (void)launch_kernel(false, k, dim3((unsigned)T), dim3(K_THREADS), st, scores, stride, topk_out, pos_start, topk, keys, topk, nullptr);
     return r3::launched("DSA selection (RDNA3)");
+}
+
+// ---- long contexts ----
+
+// Each row of topk_out holds places in its row of `found`, where the segments follow each other, topk keys each: they become numbers of keys.
+__global__ void __launch_bounds__(256) k_r3_dsa_join(const int32_t* __restrict__ found, int step, int segment, int topk, int32_t* __restrict__ topk_out) {
+    const int32_t* from = found + (size_t)blockIdx.x * step;
+    int32_t* out = topk_out + (size_t)blockIdx.x * topk;
+    for (int i = threadIdx.x; i < topk; i += 256) {
+        const int at = out[i];
+        out[i] = from[at] + at / topk * segment;
+    }
+}
+
+// Scores and selection of T rows that see more keys than the registers hold: the keys go by segments of 128K at most. The scores of some hundred rows then fit in the Infinity Cache,
+// and the keys come from the memory once for all these rows, not once for 32. Each segment gives its topk best keys; those of the row are the best of these: what comes after topk
+// others in its segment does in the row too, and equal scores go by index in both. false = nothing launched.
+static bool launch_segments(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx, const __nv_bfloat16* idx_k_cache, float* scores, size_t elems, int32_t* topk_out, int pos_start,
+                            int T, int topk, int idx_heads, int idx_dim, cudaStream_t st) {
+    static const int env = r3_env("NCX_R3_DSA"), env_topk = r3_env("NCX_R3_TOPK");
+    const int most = 16 * K_CHUNK, keys = pos_start + T, parts = (keys + most - 1) / most;
+    if (parts < 2 || parts > 8 || idx_heads != HEADS || idx_dim != DIM || T <= 8 || T > most / 4 || pos_start < 0 || topk < 8 || topk > 2 * K_CHUNK / 8 ||
+        !r3::wanted(r3_switch.dsa, env) || !r3::wanted(r3_switch.topk, env_topk)) return false;
+    const int segment = ((keys + parts - 1) / parts + S_KEYS - 1) & ~(S_KEYS - 1), step = parts * topk;  // all the rows see all the segments but the last, which has 60,000 keys or more
+    const int rows = (int)std::min<size_t>((size_t)T, elems / (size_t)(segment + 2 * step)) & ~(S_TOK - 1);
+    if (rows == 0 || !r3::may_launch()) return false;
+    const float w_scale = 1.0f / sqrtf((float)(idx_dim * idx_heads));
+    for (int t0 = 0; t0 < T; t0 += rows) {
+        const int tc = std::min(rows, T - t0);
+        int32_t* const found = reinterpret_cast<int32_t*>(scores + (size_t)tc * segment);
+        unsigned* const best = reinterpret_cast<unsigned*>(found + (size_t)tc * step);
+        for (int s = 0; s < parts; ++s) {
+            const int pos = pos_start + t0 - s * segment, n = std::min(segment, pos + tc);
+            k_r3_dsa_scores<<<dim3((unsigned)((tc + S_TOK - 1) / S_TOK), (unsigned)((n + S_KEYS - 1) / S_KEYS)), S_WAVES * 32, 0, st>>>(
+                q_idx + (size_t)t0 * HEADS * DIM, w_idx + (size_t)t0 * HEADS, idx_k_cache + (size_t)s * segment * DIM, scores, pos, tc, segment, w_scale);
+            (void)launch_kernel(false, n <= 8 * K_CHUNK ? &k_r3_dsa_topk<8> : &k_r3_dsa_topk<16>, dim3((unsigned)tc), dim3(K_THREADS), st, scores, segment, found + s * topk, pos, topk, n, step,
+                                best + s * topk);
+        }
+        (void)launch_kernel(false, &k_r3_dsa_topk<2>, dim3((unsigned)tc), dim3(K_THREADS), st, reinterpret_cast<const float*>(best), step, topk_out + (size_t)t0 * topk, step, topk, step, topk, nullptr);
+        k_r3_dsa_join<<<tc, 256, 0, st>>>(found, step, segment, topk, topk_out + (size_t)t0 * topk);
+    }
+    return r3::launched("DSA by segments (RDNA3)");
 }
 
 // ---- score buffer ----

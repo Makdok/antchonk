@@ -1,0 +1,52 @@
+name: AMD build
+
+# Compiles the engine for the RX 7900 XTX (engine/src/nemochonk/ncx_amd) under Linux, the way amd/build.sh does it. There is no card on the
+# runner: the kernels are compiled, not run.
+
+on:
+  push:
+    paths:
+      - 'amd/build.sh'
+      - 'engine/src/nemochonk/**'
+      - 'engine/include/**'
+      - '.github/workflows/amd-build.yml'
+  pull_request:
+    paths:
+      - 'amd/build.sh'
+      - 'engine/src/nemochonk/**'
+      - 'engine/include/**'
+      - '.github/workflows/amd-build.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: amd-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: RX 7900 XTX, Linux, ROCm 7.2
+    # a branch of this repository was built when it was pushed: only the pull requests from another one are built again
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    container: rocm/dev-ubuntu-24.04:7.2.4-complete
+    steps:
+      - name: Tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates cmake ninja-build python3
+          cmake --version | head -1
+          /opt/rocm/llvm/bin/clang++ --version | head -1
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build
+        run: amd/build.sh
+      - name: No llama.cpp kernels in the program
+        run: python3 tools/check_no_mmq.py build-amd/strata-nemochonk
+      - name: Log
+        if: always()
+        run: tail -40 build-amd.log

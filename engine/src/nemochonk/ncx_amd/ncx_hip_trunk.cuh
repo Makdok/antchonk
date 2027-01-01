@@ -527,8 +527,11 @@ void launch_gdp_fused(const __nv_bfloat16* fused_in, int T,
                       const __nv_bfloat16* o_norm_w, __nv_bfloat16* out,
                       int n_heads, float decay_lower_bound, float eps,
                       __nv_bfloat16* q_hist, __nv_bfloat16* k_hist,
-                      __nv_bfloat16* v_hist, float* ssm_hist, cudaStream_t st) {
+                      __nv_bfloat16* v_hist, float* ssm_hist, cudaStream_t st, R3Beside by) {
 #if defined(STRATA_USE_HIP)
+    if (r3dec_try_launch_gdp_fused(fused_in, T, q_st, q_w, k_st, k_w, v_st, v_w, A_log, dt_bias,
+                                   ssm_state, o_norm_w, out, n_heads, decay_lower_bound, eps,
+                                   q_hist, k_hist, v_hist, ssm_hist, st, by)) return;
     hipq::k_hip_gdp_fused<<<dim3(n_heads), dim3(256), 0, st>>>(
         fused_in, T, q_st, q_w, k_st, k_w, v_st, v_w, A_log, dt_bias,
         ssm_state, o_norm_w, out, n_heads, decay_lower_bound, eps,

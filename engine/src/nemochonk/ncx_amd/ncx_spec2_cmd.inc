@@ -1,6 +1,7 @@
 // ncx_spec2_cmd.inc - nc-fastmtp lane: greedy generation with the Spec2 policy and the `spec2` benchmark command.
 //   ncx spec2 --model PACK [--dmtp5 DMTP5] --prompts P.json --first-prompt A --max-prompts N --gen G
 //             [--predict none|self|noisy|<file of comma separated ids>] [--no-mtp] [--no-look] [--no-pred]
+//             [--temp T [--top-p P] [--min-p P] [--top-k K] [--seed S]]   tokens drawn at a temperature (AMD); the two runs draw the same ones
 // Per prompt: plain greedy, then the speculative run; prints whether the two outputs are identical and where the tokens came from.
 
 static void spec2_prefill(Engine& e, const std::vector<int>& prompt, bool with_mtp) {
@@ -10,8 +11,9 @@ static void spec2_prefill(Engine& e, const std::vector<int>& prompt, bool with_m
     if (with_mtp) e.mtp_begin_request(prompt.data(), (int)prompt.size());
     const int Pn = (int)prompt.size();
     bool have_prev = false;
-    for (int o = 0; o < Pn; o += e.Tmax) {
-        const int T = std::min(e.Tmax, Pn - o);
+    const int step = e.lent_reads ? std::min(e.pp_begin(Pn, e.Tmax), 512) : e.Tmax;
+    for (int o = 0; o < Pn; o += step) {
+        const int T = std::min(step, Pn - o);
         e.forward(prompt.data() + o, T);
         if (with_mtp) mtp_prefill_chunk(e, prompt.data(), o, T, Pn, have_prev);
         if (o + T == Pn) e.logits(T - 1, 1);
@@ -46,8 +48,7 @@ static int plain_generate(Engine& e, const std::vector<int>& prompt, int max_new
     out.push_back(y);
     while ((int)out.size() < max_new && y != EOS) {
         e.forward(&y, 1);
-        e.logits(0, 1);
-        y = e.argmax_row0();
+        y = e.pick_row0(0);
         out.push_back(y);
     }
     return (int)out.size();
@@ -72,6 +73,7 @@ static int cmd_spec2(Engine& e, const std::string& prompts, int first, int max_p
         while (*p) {
             long v = std::strtol(p, &endp, 10);
             if (endp == p) { ++p; continue; }
+            if (v < 0 || v >= VOCAB) { std::fprintf(stderr, "spec2: %s: no such token: %ld\n", predict.c_str(), v); return 1; }
             file_pred.push_back((int)v);
             p = endp;
         }
@@ -88,6 +90,7 @@ static int cmd_spec2(Engine& e, const std::string& prompts, int first, int max_p
     double tp = 0, ts = 0;
     uint64_t ntp = 0, nts = 0, same = 0, cmp = 0, full_same = 0;
     double sum_td = 0, sum_tv = 0; uint64_t sum_cyc = 0, sum_em = 0, sum_pl = 0;
+    Spec2::Stats::Win sum_win[9];
     int done = 0;
     for (size_t pi = (size_t)first; pi < j.arr.size() && done < max_prompts; ++pi, ++done) {
         std::vector<int> ids;
@@ -106,7 +109,7 @@ static int cmd_spec2(Engine& e, const std::string& prompts, int first, int max_p
             for (size_t i = 0; i < o1.size(); ++i) {
                 r ^= r << 13; r ^= r >> 7; r ^= r << 17;
                 const int k = (int)(r % 100);
-                if (k < 4) pn.push_back((int)(r >> 20) % 50000 + 1000);
+                if (k < 4) pn.push_back((int)((r >> 20) % 50000) + 1000);
                 else if (k < 6) continue;
                 else pn.push_back(o1[i]);
             }
@@ -123,6 +126,10 @@ static int cmd_spec2(Engine& e, const std::string& prompts, int first, int max_p
         if (o1 == o2) ++full_same;
         const auto& st = S.st;
         sum_td += st.t_draft; sum_tv += st.t_verify; sum_cyc += st.cycles; sum_em += st.emitted; sum_pl += st.plain;
+        for (int t = 1; t <= 8; ++t) {
+            auto& a = sum_win[t]; const auto& b = st.win[t];
+            a.n += b.n; a.ms += b.ms; a.miss += b.miss; a.miss2 += b.miss2; a.miss_ms += b.miss_ms;
+        }
         std::printf("SPEC2 %-18s plain %3zu tok %.3fs (%.1f t/s) | spec %3zu tok %.3fs (%.1f t/s) x%.2f | identical %s (prefix %zu/%zu) | cycles %llu tau %.2f plain-cycles %llu | "
                     "pred used %llu %llu/%llu | look used %llu %llu/%llu (tries %llu found %llu long-enough %llu meanL %.1f) | mtp used %llu %llu/%llu\n",
                     id.c_str(), o1.size(), dp, o1.size() / (dp), o2.size(), ds, o2.size() / (ds), (o2.size() / (ds)) / (o1.size() / (dp)),
@@ -130,13 +137,32 @@ static int cmd_spec2(Engine& e, const std::string& prompts, int first, int max_p
                     (unsigned long long)st.plain, (unsigned long long)st.used[0], (unsigned long long)st.accepted[0], (unsigned long long)st.drafted[0],
                     (unsigned long long)st.used[1], (unsigned long long)st.accepted[1], (unsigned long long)st.drafted[1], (unsigned long long)st.look_try, (unsigned long long)st.look_found, (unsigned long long)st.look_minlen, st.look_minlen ? (double)st.look_Lsum / (double)st.look_minlen : 0.0,
                     (unsigned long long)st.used[2], (unsigned long long)st.accepted[2], (unsigned long long)st.drafted[2]);
+        {   // prints of the two texts, by length: runs of different lengths and builds can be compared
+            auto print_of = [](const std::vector<int>& o, size_t n) { uint32_t h = 2166136261u; for (size_t i = 0; i < n; ++i) h = (h ^ (uint32_t)o[i]) * 16777619u; return h; };
+            std::printf("SPEC2 TEXT %-13s", id.c_str());
+            for (size_t n : {(size_t)5, (size_t)20, (size_t)60, (size_t)100, (size_t)200, (size_t)400, (size_t)1000, (size_t)2000, (size_t)4000, (size_t)8000})
+                if (n <= std::min(o1.size(), o2.size())) std::printf(" | %zu tok plain %08x spec %08x", n, print_of(o1, n), print_of(o2, n));
+            std::printf("\n");
+        }
+        e.stamp_print(id.c_str());
         std::fflush(stdout);
     }
+#if defined(STRATA_USE_HIP)
+    ncx::r3_head_print_stats(e.r3head);
+#endif
     std::printf("SPEC2 TOTAL plain %.1f tok/s, spec %.1f tok/s (x%.2f); outputs identical for %llu of %d prompts; window cost ms: ", ntp / tp, nts / ts, (nts / ts) / (ntp / tp),
                 (unsigned long long)full_same, done);
     for (int t = 1; t <= 8; ++t) if (S.cn[t]) std::printf("T%d=%.2f(%d) ", t, S.cw[t], S.cn[t]);
     std::printf("\n");
     std::printf("SPEC2 CYCLES %llu (plain %llu), tau %.2f, draft %.2f ms/cycle, verify %.2f ms/cycle\n", (unsigned long long)sum_cyc, (unsigned long long)sum_pl,
                 sum_cyc ? (double)sum_em / (double)sum_cyc : 0.0, sum_cyc ? 1e3 * sum_td / (double)sum_cyc : 0.0, sum_cyc ? 1e3 * sum_tv / (double)sum_cyc : 0.0);
+    std::printf("SPEC2 WINDOWS");  // per size: mean time, mean number of missing experts, time that one more of them costs, time without any
+    for (int t = 1; t <= 8; ++t) {
+        const auto& w = sum_win[t];
+        if (!w.n) continue;
+        const double n = (double)w.n, ms = w.ms / n, miss = w.miss / n, var = w.miss2 / n - miss * miss, slope = var > 1e-9 ? (w.miss_ms / n - miss * ms) / var : 0.0;
+        std::printf(" | T%d %llu: %.2f ms, %.1f missing, %.0f us each, %.2f ms without", t, (unsigned long long)w.n, ms, miss, 1e3 * slope, ms - slope * miss);
+    }
+    std::printf("\n");
     return full_same == (uint64_t)done ? 0 : 3;
 }

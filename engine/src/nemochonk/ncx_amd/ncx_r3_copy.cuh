@@ -6,7 +6,7 @@
 namespace ncx {
 namespace r3copy {
 
-constexpr int SLABS = 10;           // experts of one token
+constexpr int SLABS = SLAB_COPIES;
 constexpr uint32_t CHUNK = 16384;   // bytes of one block: 8 waves, 4 loads of 512 contiguous bytes each
 
 struct SlabList {

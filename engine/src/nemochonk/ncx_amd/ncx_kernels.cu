@@ -1,5 +1,6 @@
 // ncx_kernels.cu - NemoChonk-on-.strata kernels that the PR-derived library (ncpr/) does not have:
 // codec decode to BF16 (+ inverse FWHT128), embedding gather, and the codec-aware routed expert path.
+#include "ncx_hip_lanes.cuh"
 #include "ncx_kernels.hpp"
 
 #include "ncx_codec.cuh"
@@ -8,6 +9,8 @@
 #include <cooperative_groups.h>
 #else
 #include "ncx_r3_common.cuh"
+#include "ncx_r3_wait.cuh"
+#include "ncx_r3_head.hpp"
 #endif
 
 #include <algorithm>
@@ -17,7 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
-#include "ncx_hip_dpp.cuh"  // RDNA2: register-file lane exchanges (bit-identical)
+#include "ncx_hip_dpp.cuh"  // RDNA2 and RDNA3: register-file lane exchanges (bit-identical)
 
 
 namespace ncx {
@@ -93,13 +96,18 @@ __global__ void k_decode_mat(int code, const uint8_t* __restrict__ src, int rows
 }
 
 // Fast superblock-parallel GGUF IQ* / Q4_K / Q8_0 -> BF16/F32 decoder (1 warp = 32 lanes x 8 elems = 256-weight superblock)
-template <typename OutT>
-__global__ void k_decode_iq_mat(int code, const uint8_t* __restrict__ src, int n_sb, OutT* __restrict__ out) {
+// SLICES: into the layout of ncx_r3_gate.cuh, rows of `cols` values from the row `first` on
+template <typename OutT, bool SLICES = false>
+__global__ void k_decode_iq_mat(int code, const uint8_t* __restrict__ src, int n_sb, OutT* __restrict__ out, int cols, int first) {
     const int sb_idx = (blockIdx.x * 8) + (threadIdx.x >> 5);
     if (sb_idx >= n_sb) return;
     const int lane = threadIdx.x & 31;
     const uint8_t* sb = src + (size_t)sb_idx * (size_t)iq_sb_bytes(code);
     OutT* dst = out + (size_t)sb_idx * 256 + lane * 8;
+    if constexpr (SLICES) {
+        const int row = first + sb_idx / (cols >> 8), col = sb_idx % (cols >> 8) * 256 + lane * 8;
+        dst = out + (size_t)(row >> 8) * 256 * cols + ((size_t)(col >> 6) * 256 + (row & 255)) * 64 + (col & 63);
+    }
     const int ib = lane >> 2;
     const int l  = lane & 3;
     float v[8];
@@ -278,7 +286,7 @@ void launch_decode_bf16(int code, const uint8_t* src, int rows, int cols, bool f
 #if !defined(STRATA_USE_HIP)
         if (is_r4_iq_code(code)) { iqtrunk::try_launch_decode_r4<__nv_bfloat16>(code, src, n_sb, out, st); return; }
 #endif
-        k_decode_iq_mat<__nv_bfloat16><<<(n_sb + 7) / 8, 256, 0, st>>>(code, src, n_sb, out);
+        k_decode_iq_mat<__nv_bfloat16><<<(n_sb + 7) / 8, 256, 0, st>>>(code, src, n_sb, out, 0, 0);
         return;
     }
     k_decode_mat<__nv_bfloat16><<<rows, 128, 0, st>>>(code, src, rows, cols, fwht ? 1 : 0, e8p, out);
@@ -293,7 +301,7 @@ void launch_decode_f32(int code, const uint8_t* src, int rows, int cols, bool fw
 #if !defined(STRATA_USE_HIP)
         if (is_r4_iq_code(code)) { iqtrunk::try_launch_decode_r4<float>(code, src, n_sb, out, st); return; }
 #endif
-        k_decode_iq_mat<float><<<(n_sb + 7) / 8, 256, 0, st>>>(code, src, n_sb, out);
+        k_decode_iq_mat<float><<<(n_sb + 7) / 8, 256, 0, st>>>(code, src, n_sb, out, 0, 0);
         return;
     }
     k_decode_mat<float><<<rows, 128, 0, st>>>(code, src, rows, cols, fwht ? 1 : 0, e8p, out);
@@ -302,7 +310,7 @@ void launch_decode_f32(int code, const uint8_t* src, int rows, int cols, bool fw
 void launch_decode_iq_h(int code, const uint8_t* src, int rows, int cols, __half* out, cudaStream_t st) {
     const int n_sb = (int)(((size_t)rows * (size_t)cols) >> 8);
     if (is_r4_iq_code(code)) { iqtrunk::try_launch_decode_r4<__half>(code, src, n_sb, out, st); return; }
-    k_decode_iq_mat<__half><<<(n_sb + 7) / 8, 256, 0, st>>>(code, src, n_sb, out);
+    k_decode_iq_mat<__half><<<(n_sb + 7) / 8, 256, 0, st>>>(code, src, n_sb, out, 0, 0);
 }
 bool launch_repack_iq_to_r4(int src_code, const uint8_t* src, uint8_t* dst, int64_t total_blocks, cudaStream_t st) {
     return launch_repack_iq_to_r4_impl(src_code, src, dst, total_blocks, st);
@@ -692,13 +700,31 @@ void set_bw_experts(bool on) {
 }
 void set_expert_rows(int t) { g_cur_T = t; }
 void set_expert_shapes(int w1r, int w2p, int int8) { g_w1r = w1r; g_w2p = w2p; g_expert_int8 = int8; }
+static int g_gguf_iq_experts = 0;
+#if defined(STRATA_USE_HIP)
+static void r3dec_prep_expert_z_fwd(const __nv_bfloat16* z, int T, cudaStream_t st);
+#endif
 void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaStream_t st) {
     sc.z = z;  // the latent transform now happens inside the w1 kernel (no separate launch)
+#if defined(STRATA_USE_HIP)
+    if (g_gguf_iq_experts) r3dec_prep_expert_z_fwd(z, T, st);
+#endif
 }
-static int g_gguf_iq_experts = 0;
 void set_gguf_iq_experts(bool on) { g_gguf_iq_experts = on ? 1 : 0; }
 
 #if defined(STRATA_USE_HIP)
+static bool r3dec_try_launch_expert_iq(int c1, int c2, const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10,
+                                       float cs, ExpertScratch& sc, cudaStream_t st, int mode, int cur_T);
+static bool r3dec_try_launch_gdp_fused(const __nv_bfloat16* fused_in, int T,
+                                       __nv_bfloat16* q_st, const __nv_bfloat16* q_w,
+                                       __nv_bfloat16* k_st, const __nv_bfloat16* k_w,
+                                       __nv_bfloat16* v_st, const __nv_bfloat16* v_w,
+                                       const float* A_log, const float* dt_bias, float* ssm_state,
+                                       const __nv_bfloat16* o_norm_w, __nv_bfloat16* out,
+                                       int n_heads, float decay_lower_bound, float eps,
+                                       __nv_bfloat16* q_hist, __nv_bfloat16* k_hist,
+                                       __nv_bfloat16* v_hist, float* ssm_hist, cudaStream_t st, R3Beside by);
+static void r3dec_init_slots_fwd(cudaStream_t st0, cudaStream_t st1);
 #include "ncx_hip_iq_repack.cuh"
 #include "ncx_hip_iq.cuh"
 #include "ncx_r3_iq.cuh"
@@ -788,6 +814,16 @@ __global__ void k_expert_iq_w2(const ExpDesc* __restrict__ tab, const int* __res
         for (int w = 0; w < 8; ++w) s += part[w][threadIdx.x];
         y[(size_t)p * ROWS + r0 + threadIdx.x] = s;
     }
+}
+
+// Can a decode window give its pairs in two calls, with -1 at the empty places of each list?
+bool expert_pairs_split() {
+#if defined(STRATA_USE_HIP)
+    static const bool hip_iq = !std::getenv("NCX_HIP_IQ") || std::atoi(std::getenv("NCX_HIP_IQ")) != 0;
+    return g_gguf_iq_experts && hip_iq && hipiq::g_iq_layer_c1 != 0 && hipiq::g_iq_layer_c2 != 0 && !hipiq::iq_dedup_on();
+#else
+    return false;
+#endif
 }
 
 // run the pairs in d_pairs[0..np) (or all T*K10 pairs when d_pairs == nullptr); tab is indexed by expert id
@@ -1243,6 +1279,7 @@ void dm_init_slots(cudaStream_t second_st) {
 #endif
 #if defined(STRATA_USE_HIP)
     (void)hipdedup::ensure_scratch();
+    r3dec_init_slots_fwd(nullptr, second_st);
 #endif
     (void)0;
 }
@@ -1590,9 +1627,130 @@ void launch_topk_det(const float* scores, int stride, int32_t* topk_out, int pos
 #if defined(STRATA_USE_HIP)
 #include "ncx_r3_gate.cuh"
 #include "ncx_r3_flow.cuh"
+#include "ncx_r3_decode.cuh"
+#include "ncx_r3_dsa_dec.cuh"
+#include "ncx_r3_attn.cuh"
+#include "ncx_r3_head.cuh"
 #endif
 
 namespace ncx {
+
+#if defined(STRATA_USE_HIP)
+static bool r3dec_try_launch_expert_iq(int c1, int c2, const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10,
+                                       float cs, ExpertScratch& sc, cudaStream_t st, int mode, int cur_T) {
+    return r3dec::try_launch_expert_iq(c1, c2, tab, d_ids, d_pairs, np, K10, cs, sc, st, mode, cur_T);
+}
+static void r3dec_prep_expert_z_fwd(const __nv_bfloat16* z, int T, cudaStream_t st) {
+    r3dec::prep_expert_z(z, T, st);
+}
+static bool r3dec_try_launch_gdp_fused(const __nv_bfloat16* fused_in, int T,
+                                       __nv_bfloat16* q_st, const __nv_bfloat16* q_w,
+                                       __nv_bfloat16* k_st, const __nv_bfloat16* k_w,
+                                       __nv_bfloat16* v_st, const __nv_bfloat16* v_w,
+                                       const float* A_log, const float* dt_bias, float* ssm_state,
+                                       const __nv_bfloat16* o_norm_w, __nv_bfloat16* out,
+                                       int n_heads, float decay_lower_bound, float eps,
+                                       __nv_bfloat16* q_hist, __nv_bfloat16* k_hist,
+                                       __nv_bfloat16* v_hist, float* ssm_hist, cudaStream_t st, R3Beside by) {
+    return r3dec::launch_gdp_fused_r3(fused_in, T, q_st, q_w, k_st, k_w, v_st, v_w, A_log, dt_bias, ssm_state,
+                                      o_norm_w, out, n_heads, decay_lower_bound, eps, q_hist, k_hist, v_hist, ssm_hist, true, st, by);
+}
+static void r3dec_init_slots_fwd(cudaStream_t st0, cudaStream_t st1) { r3dec::init_slots(st0, st1); r3dsadec::init_slots(st0, st1); r3attn::init_slots(st0, st1); }
+void r3_own_slots(cudaStream_t st) { r3dec_init_slots_fwd(st, st); }
+bool r3_router_on() { return r3dec::router_on(); }
+bool r3_step_ok(int T, int H, int R) { return r3dec::step_ok(T, H, R); }
+bool r3_out_ok(int code, int M, int N, int K, cudaStream_t trunk) { return r3dec::out_ok(code, M, N, K, trunk); }
+bool launch_r3_out(int code, const uint8_t* raw, int M, int N, __nv_bfloat16* y, cudaStream_t trunk, R3Beside by, cudaStream_t st) {
+    return r3dec::launch_out(code, raw, M, N, y, trunk, by, st);
+}
+bool launch_r3_wide_step(float* streams, const R3WideStep& s, int T, int H, int R, float eps, float max_forget, bool prebaked, cudaStream_t st) {
+    return r3dec::launch_wide_step(streams, s, T, H, R, eps, max_forget, prebaked, st);
+}
+bool launch_r3_wide_read_rmsnorm(const float* streams, const float* d_read_param, const __nv_bfloat16* norm_w, __nv_bfloat16* out,
+                                 int T, int H, int R, float eps, cudaStream_t st, bool prebaked, bool emit_q32) {
+    return r3dec::launch_wide_read_rmsnorm(streams, d_read_param, norm_w, out, T, H, R, eps, st, prebaked, emit_q32);
+}
+bool launch_r3_gemv_iq_epq(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K, float cs,
+                           __nv_bfloat16* y, bool write_y, cudaStream_t st) {
+    return r3dec::launch_gemv_iq_epq(code, raw, x, M, N, K, cs, y, write_y, st);
+}
+bool launch_r3_gemv_iq_write(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K, bool act, float cs,
+                             __nv_bfloat16* y, float* streams, const __nv_bfloat16* extra,
+                             const float* wp, const float* rp, float max_forget, bool prebaked, cudaStream_t st) {
+    return act ? r3dec::launch_gemv_iq_impl<true, true, __nv_bfloat16>(code, raw, x, M, N, K, cs, y, streams, extra, wp, rp, max_forget, prebaked, st)
+               : r3dec::launch_gemv_iq_impl<false, true, __nv_bfloat16>(code, raw, x, M, N, K, cs, y, streams, extra, wp, rp, max_forget, prebaked, st);
+}
+bool launch_r3_bf16_linear(const __nv_bfloat16* A, const __nv_bfloat16* W, __nv_bfloat16* C, int M, int N, int K, cudaStream_t st) {
+    return r3dec::launch_bf16_impl<__nv_bfloat16, false>(A, W, C, M, N, K, nullptr, nullptr, nullptr, nullptr, 0.0f, false, st);
+}
+bool launch_r3_bf16_beside(const __nv_bfloat16* A, const __nv_bfloat16* W, const uint8_t* W8, __nv_bfloat16* C, int M, int N, int K, cudaStream_t st) {
+    return r3dec::launch_bf16_beside(A, W, W8, C, M, N, K, st);
+}
+bool launch_r3_bf16_linear_f32(const __nv_bfloat16* A, const __nv_bfloat16* W, float* C, int M, int N, int K, cudaStream_t st) {
+    return r3dec::launch_bf16_impl<float, false>(A, W, C, M, N, K, nullptr, nullptr, nullptr, nullptr, 0.0f, false, st);
+}
+bool launch_r3_bf16_write(const __nv_bfloat16* A, const __nv_bfloat16* W, __nv_bfloat16* C, int M, int N, int K,
+                          float* streams, const __nv_bfloat16* extra, const float* wp, const float* rp,
+                          float max_forget, bool prebaked, cudaStream_t st) {
+    return r3dec::launch_bf16_impl<__nv_bfloat16, true>(A, W, C, M, N, K, streams, extra, wp, rp, max_forget, prebaked, st);
+}
+bool launch_r3_gate_down(const __nv_bfloat16* A, const __nv_bfloat16* W1, const __nv_bfloat16* W2, const uint8_t* W2q8,
+                         float* C1, __nv_bfloat16* C2, __nv_bfloat16* H2, int M, int N1, int N2, int K, cudaStream_t st) {
+    return r3dec::launch_gate_down(A, W1, W2, W2q8, C1, C2, H2, M, N1, N2, K, st);
+}
+bool launch_r3_moe_router_topk(const float* logits, const float* biases, int32_t* ids, float* wts,
+                               int T, int E, int K, float routed_scale, bool bias_in_score_space, cudaStream_t st, int32_t* h_ids) {
+    return r3dec::launch_moe_router_topk(logits, biases, ids, wts, T, E, K, routed_scale, bias_in_score_space, st, h_ids);
+}
+bool launch_r3_combine_norm(const float* y, const float* wts, const __nv_bfloat16* w, __nv_bfloat16* out,
+                            int T, int K10, float eps, cudaStream_t st) {
+    return r3dec::launch_combine_norm(y, wts, w, out, T, K10, eps, st);
+}
+bool launch_r3_choice(const float* logits, const float* biases, int32_t* ids, float* wts, int T, float routed_scale, float* y, float* h, int32_t* h_ids, uint32_t h_tag,
+                      const R3Lookup& look, cudaStream_t st) {
+    return r3dec::launch_choice(logits, biases, ids, wts, T, routed_scale, y, h, h_ids, h_tag, look, st);
+}
+bool launch_r3_sum(const float* y, const float* wts, const __nv_bfloat16* w, __nv_bfloat16* out, int T, float eps, const R3Lookup& look, cudaStream_t st) {
+    return r3dec::launch_sum(y, wts, w, out, T, eps, look, st);
+}
+bool launch_expert_packets(int part, const R3Lookup& look, const int* d_ids, int T, int K10, float clamp_scale, ExpertScratch& sc, cudaStream_t st) {
+    return g_gguf_iq_experts && hipiq::launch_packets_hip(part, look, d_ids, T, K10, clamp_scale, sc, st);
+}
+bool launch_expert_late(int part, const R3Lookup& look, int T, int K10, float clamp_scale, ExpertScratch& sc, cudaStream_t st) {
+    return hipiq::launch_late_hip(part, look, T, K10, clamp_scale, sc, st);
+}
+bool launch_r3_dsa_in(const __nv_bfloat16* x, int wq_code, const uint8_t* wq_raw,
+                      const __nv_bfloat16* wk, const __nv_bfloat16* wv,
+                      const __nv_bfloat16* idx_wk, const __nv_bfloat16* kn_w, const __nv_bfloat16* kn_b,
+                      const __nv_bfloat16* idx_wp, const __nv_bfloat16* qn_w, const __nv_bfloat16* qn_b,
+                      const __nv_bfloat16* idx_wq_b,
+                      __nv_bfloat16* dsa_q, __nv_bfloat16* kc, __nv_bfloat16* vc,
+                      __nv_bfloat16* d_idx_k, __nv_bfloat16* ikc,
+                      __nv_bfloat16* idx_w, __nv_bfloat16* idx_q,
+                      int p0, int kv_p0, int M, int K, int n_q, int n_kv, int idx_heads, int idx_hd,
+                      float eps, bool with_q, cudaStream_t st) {
+    return r3dsadec::launch_dsa_in(x, wq_code, wq_raw, wk, wv, idx_wk, kn_w, kn_b, idx_wp, qn_w, qn_b, idx_wq_b,
+                                   dsa_q, kc, vc, d_idx_k, ikc, idx_w, idx_q, p0, kv_p0, M, K, n_q, n_kv, idx_heads, idx_hd, eps, with_q, st);
+}
+bool launch_r3_dsa_score_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx, const __nv_bfloat16* idx_k_cache,
+                              float* scores, size_t scores_elems, int32_t* topk_out,
+                              int pos_start, int T, int idx_heads, int idx_hd, int topk, cudaStream_t st) {
+    return r3dsadec::launch_dsa_score_topk(q_idx, w_idx, idx_k_cache, scores, scores_elems, topk_out,
+                                           pos_start, T, idx_heads, idx_hd, topk, st);
+}
+void r3_dsa_reserve(const __nv_bfloat16* const* keys, int n, int max_kv, cudaStream_t st) { r3dsadec::reserve_shadow_i8(keys, n, max_kv, st); }
+bool launch_r3_attn_choose(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx, const __nv_bfloat16* idx_k_cache, float* scores, size_t scores_elems, int32_t* list, int p0, int T,
+                           R3Beside b, cudaStream_t st) {
+    return r3attn::launch_choose(q_idx, w_idx, idx_k_cache, scores, scores_elems, list, p0, T, b, st);
+}
+bool launch_r3_attn_read(const __nv_bfloat16* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache, const int32_t* list, float* sums, float* scales, __nv_bfloat16* out, int p0, int T,
+                         cudaStream_t st) {
+    r3dec::ActSlot* a = r3dec::act_slot_for(st);  // the output in INT8, for the matrix that follows
+    if (a == nullptr || !r3attn::launch_read(q, k_cache, v_cache, list, sums, scales, out, a->xq[0], a->xsc[0], p0, T, st)) return false;
+    r3dec::act_set_tag(a, out, T, r3attn::HEADS * r3attn::DIM, false, 0.0f, 0);
+    return true;
+}
+#endif
 
 R3Switch r3_switch;
 bool reserve_gdp_halo(int T) { return gdppp::reserve_gdp_halo(T); }
@@ -1607,12 +1765,23 @@ void launch_gdp_prefill_fused(__nv_bfloat16* d_fused, __nv_bfloat16* q_conv, __n
 }
 
 void launch_gdp_verify_ro(const GdpCommitDesc& desc, const __nv_bfloat16* o_norm_w, __nv_bfloat16* d_o, __nv_bfloat16* d_onorm,
-                          int T, int H, float decay_lower_bound, float eps, cudaStream_t st) {
+                          int T, int H, float decay_lower_bound, float eps, cudaStream_t st, R3Beside by) {
+#if defined(STRATA_USE_HIP)
+    const int dq = H * 128, dk = H * 384;
+    if (r3dec::launch_gdp_fused_r3(desc.ver_fused, T, desc.q_conv, desc.conv_w,
+                                   desc.k_conv, desc.conv_w + (size_t)dq * 4,
+                                   desc.v_conv, desc.conv_w + (size_t)(dq + dk) * 4,
+                                   desc.A_log, desc.dt_bias, desc.ssm, o_norm_w, d_onorm,
+                                   H, decay_lower_bound, eps, nullptr, nullptr, nullptr, nullptr, false, st, by)) return;
+#endif
     gdppp::launch_gdp_verify_ro_impl(desc, o_norm_w, d_o, d_onorm, T, H, decay_lower_bound, eps, st);
 }
 
 void launch_gdp_commit(const GdpCommitDesc* d_descs, int n_layers, int n_commit, int H, float decay_lower_bound, cudaStream_t st) {
-    gdppp::launch_gdp_commit_impl(d_descs, n_layers, n_commit, H, decay_lower_bound, st);
+    gdppp::launch_gdp_commit_impl(d_descs, n_layers, n_commit, nullptr, H, decay_lower_bound, st);
+}
+void launch_gdp_commit(const GdpCommitDesc* d_descs, int n_layers, const uint32_t* d_n_commit, int H, float decay_lower_bound, cudaStream_t st) {
+    gdppp::launch_gdp_commit_impl(d_descs, n_layers, 0, d_n_commit, H, decay_lower_bound, st);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -2058,14 +2227,35 @@ void launch_topk_det_fast(const float* scores, int stride, int32_t* topk_out, in
 
 #if defined(STRATA_USE_HIP)
 int dsa_score_rows(int rows) { return r3dsa::score_rows(rows); }
+bool launch_dsa_segments(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx, const __nv_bfloat16* idx_k_cache, float* scores, size_t elems, int32_t* topk_out, int pos_start, int T,
+                         int topk, int idx_heads, int idx_dim, cudaStream_t st) {
+    return r3dsa::launch_segments(q_idx, w_idx, idx_k_cache, scores, elems, topk_out, pos_start, T, topk, idx_heads, idx_dim, st);
+}
 size_t dsa_score_elems(size_t elems, size_t max_ctx) { return r3dsa::score_elems(elems, max_ctx); }
 bool launch_gate_gemm_f32(const __nv_bfloat16* x, const __nv_bfloat16* w, float* y, int M, int N, int K, cudaStream_t st) {
     return r3gate::launch_gemm_f32(x, w, y, M, N, K, st);
 }
+bool launch_gemm_bf16(const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* y, int M, int N, int K, cudaStream_t st) {
+    return r3gate::launch_gemm_bf16(x, w, y, M, N, K, st);
+}
+bool gemm_slices_on(const __nv_bfloat16* x, int M, int N, int K) { return r3gate::fits(x, nullptr, M, N, K) && r3::wanted(r3_switch.gemm, r3gate::gemm_env()); }
+bool launch_gemm_slices(const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* y, int M, int N, int K, cudaStream_t st) {
+    return r3gate::launch_gemm_slices(x, w, y, M, N, K, st);
+}
+bool launch_decode_slices(int code, const void* src, int rows, int cols, int first, __nv_bfloat16* w, cudaStream_t st) {
+    if (code < 0 && cols % 64 == 0) r3gate::k_to_slices<<<dim3(cols / 64, rows), 32, 0, st>>>(static_cast<const __nv_bfloat16*>(src), cols, first, w);
+    else if (is_gguf_iq_code(code) && !is_r4_iq_code(code) && cols % 256 == 0) {
+        const int n_sb = (int)((size_t)rows * (size_t)cols >> 8);
+        k_decode_iq_mat<__nv_bfloat16, true><<<(n_sb + 7) / 8, 256, 0, st>>>(code, static_cast<const uint8_t*>(src), n_sb, w, cols, first);
+    } else return false;
+    return true;
+}
 #else
 int dsa_score_rows(int rows) { return rows >= 32 ? rows & ~31 : rows; }
+bool launch_dsa_segments(const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, float*, size_t, int32_t*, int, int, int, int, int, cudaStream_t) { return false; }
 size_t dsa_score_elems(size_t elems, size_t) { return elems; }
 bool launch_gate_gemm_f32(const __nv_bfloat16*, const __nv_bfloat16*, float*, int, int, int, cudaStream_t) { return false; }
+bool launch_gemm_bf16(const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, int, int, int, cudaStream_t) { return false; }
 #endif
 
 bool launch_topk_par(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, uint32_t* scratch, size_t scratch_words, cudaStream_t st) {
@@ -2190,6 +2380,8 @@ void launch_gemv_iq_bf16(int code, const uint8_t* raw, const __nv_bfloat16* x, i
 #if defined(STRATA_USE_HIP)
     static const int hip_iq_on = std::getenv("NCX_HIP_IQ") ? std::atoi(std::getenv("NCX_HIP_IQ")) : 1;
     if (hip_iq_on) {
+        if (act ? r3dec::launch_gemv_iq_impl<true, false, __nv_bfloat16>(code, raw, x, M, N, K, cs, y, nullptr, nullptr, nullptr, nullptr, 0.0f, false, st)
+                : r3dec::launch_gemv_iq_impl<false, false, __nv_bfloat16>(code, raw, x, M, N, K, cs, y, nullptr, nullptr, nullptr, nullptr, 0.0f, false, st)) return;
         if (act ? hipiq::launch_gemv_iq_hip<true, __nv_bfloat16>(code, raw, x, M, N, K, cs, y, st)
                 : hipiq::launch_gemv_iq_hip<false, __nv_bfloat16>(code, raw, x, M, N, K, cs, y, st)) return;
     }
@@ -2207,7 +2399,10 @@ void launch_gemv_iq_f32(int code, const uint8_t* raw, const __nv_bfloat16* x, in
                         float* y, cudaStream_t st) {
 #if defined(STRATA_USE_HIP)
     static const int hip_iq_on = std::getenv("NCX_HIP_IQ") ? std::atoi(std::getenv("NCX_HIP_IQ")) : 1;
-    if (hip_iq_on && hipiq::launch_gemv_iq_hip<false, float>(code, raw, x, M, N, K, 0.0f, y, st)) return;
+    if (hip_iq_on) {
+        if (r3dec::launch_gemv_iq_impl<false, false, float>(code, raw, x, M, N, K, 0.0f, y, nullptr, nullptr, nullptr, nullptr, 0.0f, false, st)) return;
+        if (hipiq::launch_gemv_iq_hip<false, float>(code, raw, x, M, N, K, 0.0f, y, st)) return;
+    }
 #else
     static const int iq_fp32 = std::getenv("NCX_IQ_FP32") ? std::atoi(std::getenv("NCX_IQ_FP32")) : 0;
     if (!iq_fp32 && M >= 1 && M <= 8 && K <= 12288 && (K & 255) == 0) {
@@ -2229,6 +2424,7 @@ void launch_gdp_in_iq6(const int codes[4], const uint8_t* const raws[4], const i
 #if defined(STRATA_USE_HIP)
 bool launch_gdp_in6(const int codes[4], const uint8_t* const raws[4], const int ns[4], const __nv_bfloat16* w_decay, int n_decay,
                     const __nv_bfloat16* w_beta, int n_beta, const __nv_bfloat16* x, int M, int K, __nv_bfloat16* dst, cudaStream_t st) {
+    if (r3dec::launch_gdp_in6(codes, raws, ns, w_decay, n_decay, w_beta, n_beta, x, M, K, dst, st)) return true;
     return hipiq::launch_gdp_in6_hip(codes, raws, ns, w_decay, n_decay, w_beta, n_beta, x, M, K, dst, st);
 }
 #endif

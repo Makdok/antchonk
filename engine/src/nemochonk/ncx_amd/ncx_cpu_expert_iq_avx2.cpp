@@ -13,6 +13,18 @@
 namespace ncx::cpux {
 namespace {
 
+inline bool is_std_iq_code(int code) {
+    return code == DC_IQ2_XXS || code == DC_IQ2_XS || code == DC_IQ2_S ||
+           code == DC_IQ3_XXS || code == DC_IQ3_S || code == DC_IQ4_XS;
+}
+
+struct alignas(64) Q832Blk {
+    float d[8];
+    uint8_t nz32;
+    uint8_t pad[31];
+    alignas(32) int8_t qs[256];
+};
+
 inline float h2f_avx2(uint16_t h) {
     return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(h))));
 }
@@ -98,6 +110,54 @@ inline void quantize_q8k_avx2(const float* x, int nsb, Q8KBlk* out) {
         (void)shuf8;
         b.nz32 = nz32;
         b.nz64 = nz64;
+    }
+}
+
+// Per-32-element symmetric int8 quantization for IQ2/IQ3/IQ4_XS: matches GPU activation quantization granularity.
+inline void quantize_q832_avx2(const float* x, int nsb, Q832Blk* out) {
+    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+    const __m256 v_max = _mm256_set1_ps(127.0f);
+    const __m256 v_min = _mm256_set1_ps(-127.0f);
+    const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+
+    for (int s = 0; s < nsb; ++s) {
+        const float* xs = x + s * 256;
+        Q832Blk& b = out[s];
+        uint8_t nz32 = 0;
+        for (int ib = 0; ib < 8; ++ib) {
+            const float* xb = xs + ib * 32;
+            const __m256 x0 = _mm256_loadu_ps(xb + 0);
+            const __m256 x1 = _mm256_loadu_ps(xb + 8);
+            const __m256 x2 = _mm256_loadu_ps(xb + 16);
+            const __m256 x3 = _mm256_loadu_ps(xb + 24);
+            __m256 am = _mm256_max_ps(
+                _mm256_max_ps(_mm256_andnot_ps(sign_mask, x0), _mm256_andnot_ps(sign_mask, x1)),
+                _mm256_max_ps(_mm256_andnot_ps(sign_mask, x2), _mm256_andnot_ps(sign_mask, x3)));
+            __m128 a128 = _mm_max_ps(_mm256_castps256_ps128(am), _mm256_extractf128_ps(am, 1));
+            a128 = _mm_max_ps(a128, _mm_movehl_ps(a128, a128));
+            a128 = _mm_max_ss(a128, _mm_movehdup_ps(a128));
+            const float amax = _mm_cvtss_f32(a128);
+            if (amax == 0.0f) {
+                b.d[ib] = 0.0f;
+                continue;
+            }
+            const __m256 inv = _mm256_set1_ps(127.0f / amax);
+            __m256i q0 = _mm256_cvtps_epi32(_mm256_max_ps(v_min, _mm256_min_ps(v_max, _mm256_mul_ps(x0, inv))));
+            __m256i q1 = _mm256_cvtps_epi32(_mm256_max_ps(v_min, _mm256_min_ps(v_max, _mm256_mul_ps(x1, inv))));
+            __m256i q2 = _mm256_cvtps_epi32(_mm256_max_ps(v_min, _mm256_min_ps(v_max, _mm256_mul_ps(x2, inv))));
+            __m256i q3 = _mm256_cvtps_epi32(_mm256_max_ps(v_min, _mm256_min_ps(v_max, _mm256_mul_ps(x3, inv))));
+            __m256i p01 = _mm256_packs_epi32(q0, q1);
+            __m256i p23 = _mm256_packs_epi32(q2, q3);
+            __m256i qv = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(p01, p23), perm);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(b.qs + ib * 32), qv);
+            if (!_mm256_testz_si256(qv, qv)) {
+                b.d[ib] = amax * (1.0f / 127.0f);
+                nz32 |= static_cast<uint8_t>(1u << ib);
+            } else {
+                b.d[ib] = 0.0f;
+            }
+        }
+        b.nz32 = nz32;
     }
 }
 
@@ -267,6 +327,41 @@ void rows_iq_std_m_avx2(const uint8_t* base, int nsb, int r0, int nrows, const Q
             for (int m = 0; m < M; ++m) {
                 if (!qx[m][s].nz32) continue;
                 accf[m] = _mm256_fmadd_ps(_mm256_set1_ps(dx * qx[m][s].d), _mm256_cvtepi32_ps(acci[m]), accf[m]);
+            }
+        }
+        for (int m = 0; m < M; ++m) outs[m][i] = hsum8_ps(accf[m]);
+    }
+}
+
+// Per-32-element quantized M-token row dot for IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S / IQ4_XS
+template <int CODE, int M>
+void rows_iq_std_q32_m_avx2(const uint8_t* base, int nsb, int r0, int nrows, const Q832Blk* const* qx, float* const* outs) {
+    using Dec = IqDec32Avx2<CODE>;
+    const size_t rowb = static_cast<size_t>(nsb) * Dec::SBB;
+    for (int i = 0; i < nrows; ++i) {
+        const uint8_t* rowp = base + static_cast<size_t>(r0 + i) * rowb;
+        __m256 accf[M];
+        for (int m = 0; m < M; ++m) accf[m] = _mm256_setzero_ps();
+        for (int s = 0; s < nsb; ++s) {
+            uint8_t any_nz = 0;
+            for (int m = 0; m < M; ++m) any_nz |= qx[m][s].nz32;
+            if (!any_nz) continue;
+            const uint8_t* sb = rowp + static_cast<size_t>(s) * Dec::SBB;
+            _mm_prefetch(reinterpret_cast<const char*>(sb + 2048), _MM_HINT_T0);
+            const float dx = h2f_avx2(iq_u16(sb)) * Dec::K;
+            for (int ib = 0; ib < 8; ++ib) {
+                const uint8_t bit = static_cast<uint8_t>(1u << ib);
+                if (!(any_nz & bit)) continue;
+                __m256i g, sgn, sc;
+                Dec::decode(sb, ib, g, sgn, sc);
+                for (int m = 0; m < M; ++m) {
+                    if (!(qx[m][s].nz32 & bit)) continue;
+                    const __m256i xv = _mm256_load_si256(reinterpret_cast<const __m256i*>(qx[m][s].qs + ib * 32));
+                    const __m256i xs = _mm256_sign_epi8(xv, sgn);
+                    const __m256i p16 = _mm256_maddubs_epi16(g, xs);
+                    const __m256i dp = _mm256_madd_epi16(p16, sc);
+                    accf[m] = _mm256_fmadd_ps(_mm256_set1_ps(dx * qx[m][s].d[ib]), _mm256_cvtepi32_ps(dp), accf[m]);
+                }
             }
         }
         for (int m = 0; m < M; ++m) outs[m][i] = hsum8_ps(accf[m]);
@@ -497,11 +592,32 @@ void dispatch_iq_m_avx2(int code, const uint8_t* base, int nsb, int r0, int nrow
     }
 }
 
+template <int M>
+void dispatch_iq_q32_m_avx2(int code, const uint8_t* base, int nsb, int r0, int nrows, const Q832Blk* const* qx, float* const* outs) {
+    switch (code) {
+        case DC_IQ2_XXS: rows_iq_std_q32_m_avx2<DC_IQ2_XXS, M>(base, nsb, r0, nrows, qx, outs); break;
+        case DC_IQ2_XS:  rows_iq_std_q32_m_avx2<DC_IQ2_XS, M>(base, nsb, r0, nrows, qx, outs); break;
+        case DC_IQ2_S:   rows_iq_std_q32_m_avx2<DC_IQ2_S, M>(base, nsb, r0, nrows, qx, outs); break;
+        case DC_IQ3_XXS: rows_iq_std_q32_m_avx2<DC_IQ3_XXS, M>(base, nsb, r0, nrows, qx, outs); break;
+        case DC_IQ3_S:   rows_iq_std_q32_m_avx2<DC_IQ3_S, M>(base, nsb, r0, nrows, qx, outs); break;
+        case DC_IQ4_XS:  rows_iq_std_q32_m_avx2<DC_IQ4_XS, M>(base, nsb, r0, nrows, qx, outs); break;
+        default: break;
+    }
+}
+
 }  // namespace
 
 void rows_dot_iq_avx2(int code, const uint8_t* base, int K, int r0, int nrows, const float* x, float* out) {
     const int nsb = K >> 8;
     if ((K & 255) != 0 || nsb <= 0 || nsb > 32) return;
+    if (is_std_iq_code(code)) {
+        alignas(64) Q832Blk qx[32];
+        quantize_q832_avx2(x, nsb, qx);
+        const Q832Blk* qp[1] = {qx};
+        float* op[1] = {out};
+        dispatch_iq_q32_m_avx2<1>(code, base, nsb, r0, nrows, qp, op);
+        return;
+    }
     alignas(64) Q8KBlk qx[32];
     quantize_q8k_avx2(x, nsb, qx);
     const Q8KBlk* qp[1] = {qx};
@@ -512,6 +628,26 @@ void rows_dot_iq_avx2(int code, const uint8_t* base, int K, int r0, int nrows, c
 void rows_dot_iq_m_avx2(int code, const uint8_t* base, int K, int r0, int nrows, const float* const* xs, int M, float* const* outs) {
     const int nsb = K >> 8;
     if ((K & 255) != 0 || nsb <= 0 || nsb > 32) return;
+    if (is_std_iq_code(code)) {
+        for (int m0 = 0; m0 < M; m0 += 4) {
+            const int mc = std::min(4, M - m0);
+            alignas(64) Q832Blk qx[4][32];
+            const Q832Blk* qp[4];
+            float* op[4];
+            for (int k = 0; k < mc; ++k) {
+                quantize_q832_avx2(xs[m0 + k], nsb, qx[k]);
+                qp[k] = qx[k];
+                op[k] = outs[m0 + k];
+            }
+            switch (mc) {
+                case 1: dispatch_iq_q32_m_avx2<1>(code, base, nsb, r0, nrows, qp, op); break;
+                case 2: dispatch_iq_q32_m_avx2<2>(code, base, nsb, r0, nrows, qp, op); break;
+                case 3: dispatch_iq_q32_m_avx2<3>(code, base, nsb, r0, nrows, qp, op); break;
+                default: dispatch_iq_q32_m_avx2<4>(code, base, nsb, r0, nrows, qp, op); break;
+            }
+        }
+        return;
+    }
     for (int m0 = 0; m0 < M; m0 += 4) {
         const int mc = std::min(4, M - m0);
         alignas(64) Q8KBlk qx[4][32];

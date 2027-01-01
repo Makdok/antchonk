@@ -227,6 +227,7 @@ struct Spec2 {
     int64_t last[9] = {0}, tick = 0;
     double mtp_draft_ms = 0.25;
     double mtp_step_ms = 0.20;
+    double t_seen = 0;  // when the tokens of the last window were known: a draft launched ahead begins there
     // acceptance estimates: per source and bin = (accepted + prior*n0) / (drafted + n0)
     static constexpr int P_BINS = 8;
     struct Bin { double acc = 0, dr = 0; };
@@ -235,11 +236,16 @@ struct Spec2 {
     int last_mtp_len = 0;
     double mtp_rate_ratio = 1.0;  // EMA of (MTP cycle tokens per ms) / (plain tokens per ms)
     int since_mtp = 0;
+    bool next_live = false;  // the step launched behind the last window makes a draft
     struct Stats {
         uint64_t cycles = 0, emitted = 0;
         uint64_t used[3] = {0, 0, 0}, drafted[3] = {0, 0, 0}, accepted[3] = {0, 0, 0};
         uint64_t plain = 0, look_try = 0, look_found = 0, look_minlen = 0, look_Lsum = 0;
         double t_draft = 0, t_verify = 0;
+        struct Win {
+            uint64_t n = 0;
+            double ms = 0, miss = 0, miss2 = 0, miss_ms = 0;
+        } win[9];  // by window size: time, and experts that were not on the card
     } st;
 
     explicit Spec2(Engine& eng) : e(eng) {
@@ -420,6 +426,13 @@ struct Spec2 {
 // When save_last_anchor=true, caches the last row's (u0, x_attn) into (u0_anchor, x_attn_anchor) so Pass 1 reuses it directly.
 static void mtp_kv_only(Engine& e, const int* tok, const bf16* hidden, int N, bool save_last_anchor = false) {
     Engine::Mtp& m = e.mtp;
+#if defined(STRATA_USE_HIP)
+    if (m.r3d.ready) {
+        e.mtp_cells_r3(tok, hidden, N, m.mpos);
+        m.mpos += N;
+        return;
+    }
+#endif
     Layer& l = m.l;
     Dsa& d = l.dsa;
     const int cap = std::max(1, m.scratch_rows);
@@ -440,8 +453,8 @@ static void mtp_kv_only(Engine& e, const int* tok, const bf16* hidden, int N, bo
         m.mpos_lo = std::max(m.mpos_lo, m.mpos - m.W_mtp);
         m.ring_max_written = std::max(m.ring_max_written, m.mpos);
         if (save_last_anchor && (off + n == N)) {
-            CK(cudaMemcpyAsync(m.u0_anchor, m.u0 + (size_t)(n - 1) * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
-            CK(cudaMemcpyAsync(m.x_attn_anchor, e.d_normed + (size_t)(n - 1) * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
+            e.copy_row(m.u0_anchor, m.u0 + (size_t)(n - 1) * H);
+            e.copy_row(m.x_attn_anchor, e.d_normed + (size_t)(n - 1) * H);
             m.anchor_ready = true;
         }
     }
@@ -452,6 +465,9 @@ static void mtp_kv_only(Engine& e, const int* tok, const bf16* hidden, int N, bo
 // Skips prompt cells below max(0, (Pn - 1) - W_mtp) completely, and batches (h_prev + d_final_h[0..T-2]) into mtp_kv_only(..., T).
 static void mtp_prefill_chunk(Engine& e, const int* prompt, int o, int T, int Pn, bool& have_prev) {
     Engine::Mtp& m = e.mtp;
+#if defined(STRATA_USE_HIP)
+    if (m.r3d.ready) { e.mtp_read_r3(prompt, o, T, Pn, have_prev); return; }
+#endif
     const int first_cell = std::max(0, (Pn - 1) - m.W_mtp);
     const int c_beg = have_prev ? (o - 1) : o;
     const int c_end = o + T - 1;
@@ -491,9 +507,28 @@ static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std
     const int EOS = 2;
     chain.clear();
     probs.clear();
+    const int max_d = std::max(1, std::min({e.acfg.mtp_max_depth, S.cfg.max_t - 1, rem - 1, 7}));
 
-    const double t_chain0 = now_s();
+    double t_chain0 = now_s();
     ncx::MtpProxyResult pr1;
+#if defined(STRATA_USE_HIP)
+    // Every step is launched while the one before it runs, and released, or dropped, once the host has read the draft.
+    const bool r3 = m.r3d.ready;
+    if (r3) {
+        if (m.pend.n > 0) t_chain0 = S.t_seen;  // the first one was released at the end of the last window
+        else {
+            e.r3_queue(m.h_prev, 1, m.mpos, false);
+            e.r3_release(&y_cur, 1, true, 0);
+            m.pend.n = 1;
+        }
+        m.mpos += m.pend.n;
+        m.pend.n = 0;
+        if (max_d > 1) e.r3_queue(nullptr, 1, m.mpos, false);
+        pr1 = e.r3_result();
+    } else
+#else
+    const bool r3 = false;
+#endif
     if (m.anchor_ready) {
         pr1 = e.mtp_draft_step(nullptr, m.mpos - 1, 1);
         m.anchor_ready = false;
@@ -505,7 +540,6 @@ static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std
     chain.push_back(pr1.tok);
     probs.push_back(pr1.prob);
 
-    const int max_d = std::max(1, std::min({e.acfg.mtp_max_depth, S.cfg.max_t - 1, rem - 1, 7}));
     const int b0 = Spec2::prob_bin(pr1.prob);
     double run_cur = S.mp_q(0, b0);
     double E_cur = 1.0 + run_cur;
@@ -522,7 +556,15 @@ static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std
         if (r_next <= r_cur && !probe_sz) break;
         const double ts = now_s();
         const int prev_tok = chain.back();
+#if defined(STRATA_USE_HIP)
+        if (r3) {
+            e.r3_release(&prev_tok, 1, true, 0);
+            if (d + 1 < max_d) e.r3_queue(nullptr, 1, m.mpos + d, false);
+        }
+        const ncx::MtpProxyResult pr = r3 ? e.r3_result() : e.mtp_draft_step(&prev_tok, m.mpos + (d - 1), d + 1);
+#else
         const ncx::MtpProxyResult pr = e.mtp_draft_step(&prev_tok, m.mpos + (d - 1), d + 1);
+#endif
         const double step_ms = 1e3 * (now_s() - ts);
         if (step_ms < 10.0) S.mtp_step_ms = 0.8 * S.mtp_step_ms + 0.2 * step_ms;  // the first step of a depth also captures its graph (50 to 100 ms): counted, it would stop the longer drafts for good
         chain.push_back(pr.tok);
@@ -531,6 +573,10 @@ static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std
         run_cur *= S.mp_q(d, bd);
         E_cur += run_cur;
     }
+#if defined(STRATA_USE_HIP)
+    if (r3 && m.r3d.waiting) e.r3_release(nullptr, 0, false, 0);  // no step after this one
+    if (r3) m.r3d.fix();
+#endif
 }
 
 // One cycle: y_cur (committed, not yet fed) -> emitted tokens (>= 1; the last one is the new y_cur). Returns false when nothing could be done.
@@ -570,11 +616,16 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
         bin = c_look.bin;
     } else if (have_mtp && !calibrating && budget > 1) {
         ++S.since_mtp;
-        if (S.mtp_rate_ratio >= S.cfg.mtp_gate || S.since_mtp >= S.cfg.mtp_probe_every) {
+#if defined(STRATA_USE_HIP)
+        const bool coming = m.r3d.ready && m.pend.n > 0;  // decided at the end of the last window
+#else
+        const bool coming = false;
+#endif
+        if (coming ? S.next_live : S.mtp_rate_ratio >= S.cfg.mtp_gate || S.since_mtp >= S.cfg.mtp_probe_every) {
             S.since_mtp = 0;
             std::vector<int> ch;
             std::vector<float> pr;
-            const double t0 = now_s();
+            const double t0 = coming ? S.t_seen : now_s();
             mtp_chain(S, y_cur, budget, ch, pr);
             const double dt = 1e3 * (now_s() - t0);
             if (dt < 15.0) S.mtp_draft_ms = 0.8 * S.mtp_draft_ms + 0.2 * dt;  // more: a graph was captured on the way, that is not the time of a draft
@@ -642,6 +693,11 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
         bin = c_look.bin;
     }
     if (have_mtp && !mtp_cell_done) {  // keep the MTP cache in step even when no MTP draft is made this cycle (K/V only)
+#if defined(STRATA_USE_HIP)
+        if (m.r3d.ready && m.pend.n > 0) {
+            e.mtp_settle_r3(true);
+        } else
+#endif
         if (m.anchor_ready) {
             m.anchor_ready = false;  // anchor KV for (y_cur, h_prev) was already appended in the previous batched catch-up!
         } else {
@@ -653,22 +709,37 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     const int K = (int)chain.size();
     // verify window [y_cur, chain...]
     const double tv0 = now_s();
+    const auto miss0 = e.tier.misses;
     const int pos0 = e.pos;
     std::vector<int> vt((size_t)K + 1);
     vt[0] = y_cur;
     for (int i = 0; i < K; ++i) vt[(size_t)i + 1] = chain[(size_t)i];
     int am[8];
     int n_acc = 0;
+#if defined(STRATA_USE_HIP)
+    const bool r3 = have_mtp && m.r3d.ready;  // the first step of the next draft, and the commit, are launched behind the window
+#else
+    const bool r3 = false;
+#endif
     if (K == 0) {
         e.forward(vt.data(), 1);
-        e.logits(0, 1);
-        am[0] = sampler ? sampler(0) : e.argmax_row0();
+#if defined(STRATA_USE_HIP)
+        if (r3 && !sampler) {
+            e.r3_pick_argmax(1, am, false);
+        } else if (!sampler) {
+            am[0] = e.pick_row0(0);
+        } else
+#endif
+        {
+            e.logits(0, 1);
+            am[0] = sampler ? sampler(0) : e.argmax_row0();
+        }
     } else {
         e.record_hist = true;
         e.forward(vt.data(), K + 1);
         e.record_hist = false;
-        e.logits(0, K + 1);
         if (sampler) {
+            e.logits(0, K + 1);
             // Target Direct Sample Match: evaluate one target sample per verified row in sequence and stop at the
             // first mismatch or EOS so RNG consumption and emitted tokens match plain decode identically.
             for (int r = 0; r <= K; ++r) {
@@ -680,7 +751,19 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
                 }
             }
         } else {
+            const double ta0 = now_s();
+#if defined(STRATA_USE_HIP)
+            if (r3) {
+                e.r3_pick_argmax(K + 1, am, true);
+            } else {
+                e.pick_rows(0, K + 1, am);
+            }
+#else
+            e.logits(0, K + 1);
             e.argmax_rows(K + 1, am);
+#endif
+            e.ht_add("argmax: launch + wait", now_s() - ta0);
+            e.stamp("~argmax");
             while (n_acc < K && am[n_acc] == chain[(size_t)n_acc]) ++n_acc;
             // an accepted draft that is an EOS ends the answer there; and no more than the budget may be committed: roll the state back to that row, so the engine state
             // (position, recurrent state) is exactly what a plain run has at the end (the EOS is never fed). The bonus is am[n_acc] == that draft.
@@ -688,11 +771,38 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
         }
     }
     if (n_acc > budget - 1) n_acc = std::max(0, budget - 1);
-    if (K > 0) ncx::launch_gdp_commit(m.d_gdp_commit, m.n_gdp_commit, n_acc + 1, GDP_HEADS, -1e30f, e.st);
+    if (!r3) {
+        if (K > 0) ncx::launch_gdp_commit(m.d_gdp_commit, m.n_gdp_commit, n_acc + 1, GDP_HEADS, -1e30f, e.st);
+        if (K > 0) e.stamp("~commit");
+        e.kick();
+    }
     e.pos = pos0 + n_acc + 1;  // the window advanced pos by K + 1: back to "after y_cur + the accepted drafts"
-    const double ms = 1e3 * (now_s() - tv0);
-    S.st.t_verify += now_s() - tv0;
+    S.t_seen = now_s();
+    const double ms = 1e3 * (S.t_seen - tv0);
+    S.st.t_verify += S.t_seen - tv0;
     S.measured(K + 1, ms);
+    {
+        auto& w = S.st.win[K + 1];
+        const double miss = (double)(e.tier.misses - miss0);
+        ++w.n; w.ms += ms; w.miss += miss; w.miss2 += miss * miss; w.miss_ms += miss * ms;
+    }
+#if defined(STRATA_USE_HIP)
+    if (r3) {  // the accepted rows go to the card at once: the next draft starts while the host does its accounts
+        const bool over = am[n_acc] == EOS || n_acc + 1 >= budget;  // the last token is not given to the trunk: no cell for it
+        const int rows = over ? n_acc : n_acc + 1;
+        S.next_live = !over && budget - (n_acc + 1) > 1 && !(S.cn[1] < 4 && S.st.cycles < 8) && (S.mtp_rate_ratio >= S.cfg.mtp_gate || S.since_mtp + 1 >= S.cfg.mtp_probe_every);
+        int next[8];
+        for (int j = 0; j < n_acc; ++j) next[j] = chain[(size_t)j];
+        next[n_acc] = am[n_acc];
+        if (!m.r3d.waiting) e.r3_queue(e.d_final_h, n_acc + 1, m.mpos, K > 0);
+        e.r3_release(next, rows, S.next_live, K > 0 ? n_acc + 1 : 0);
+        if (over) {
+            e.copy_row(m.h_prev, e.d_final_h + (size_t)n_acc * H);
+            e.kick();
+            m.mpos += n_acc;
+        } else m.pend.n = rows;
+    }
+#endif
     // emit: accepted drafts, then the bonus
     for (int j = 0; j < n_acc && !stop; ++j) {
         if ((int)emitted.size() >= budget) { stop = true; break; }
@@ -734,17 +844,22 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     // feed back: the trunk consumed y_cur + n_acc drafts; the hidden of the last consumed row is the next h_prev.
     // When n_acc > 0 and decoding continues, batch [chain[0..n_acc-1], bonus] into ONE mtp_kv_only call with save_last_anchor=true
     // so Pass 1 of the next cycle reuses (u0_anchor, x_attn_anchor) via g_reuse with zero redundant W_e/W_h/wk/wv work!
+    if (r3) return (int)emitted.size();
     if (have_mtp) {
-        CK(cudaMemcpyAsync(m.h_prev, e.d_final_h + (size_t)n_acc * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
+        e.copy_row(m.h_prev, e.d_final_h + (size_t)n_acc * H);
         if (n_acc > 0 && !stop && (int)emitted.size() < budget) {
             int kt[8];
             for (int j = 0; j < n_acc; ++j) kt[j] = chain[(size_t)j];
             kt[n_acc] = am[n_acc];
+            const double tq0 = now_s();
             mtp_kv_only(e, kt, e.d_final_h, n_acc + 1, /*save_last_anchor=*/true);
+            e.ht_add("kv_only: launches", now_s() - tq0);
         } else {
             if (n_acc > 0) mtp_kv_only(e, chain.data(), e.d_final_h, n_acc, /*save_last_anchor=*/false);
             m.anchor_ready = false;
         }
+        e.stamp("~kv_only");
+        e.kick();
     }
     return (int)emitted.size();
 }

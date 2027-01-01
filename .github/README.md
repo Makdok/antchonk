@@ -13,7 +13,7 @@ antchonk is an unofficial fork of [Strata](https://github.com/Niko1221/Strata) 0
 | You have | Go to | Tried on |
 |---|---|---|
 | NVIDIA RTX 30, 40 or 50 with 8 GB or more, 32 GB of RAM, Windows | **[rtx/](../rtx/README.md)** | an RTX 5060 8 GB, and by users an [RTX 3070 8 GB](https://github.com/Makdok/antchonk/issues/7), an [RTX 5070 12 GB](https://github.com/Makdok/antchonk/issues/1), an [RTX 5070 Ti 16 GB](https://github.com/Makdok/antchonk/issues/6) and a [laptop RTX 5070 Ti 12 GB](https://github.com/Makdok/antchonk/issues/5) |
-| AMD RX 7900 XTX, Linux | **[amd/](../amd/README.md)** | an RX 7900 XTX 24 GB, [by a user](https://github.com/Makdok/antchonk/pull/2) |
+| AMD RX 7900 XTX, 48 GB of RAM or more, Windows or Linux | **[amd/](../amd/README.md)** | an RX 7900 XTX 24 GB, under Windows. Under Linux, version 0.3 [by a user](https://github.com/Makdok/antchonk/pull/2); [the new one waits for a tester](../amd/README.md#limits) |
 | AMD RX 5600 XT 6 GB (Navi 10 / RDNA1), Linux | **[navi10/](../navi10/README.md)** | an RX 5600 XT 6 GB (`gfx1010`), 32 GB of RAM, [by a user](https://github.com/Makdok/antchonk/pull/4) |
 | another card, another system or another model | [Strata](https://github.com/Niko1221/Strata) or [llama.cpp](https://github.com/ggml-org/llama.cpp) | |
 
@@ -89,15 +89,15 @@ On an RX 5600 XT 6 GB (`gfx1010`, Linux) with Contour C2-Lite (28 GB, `--ctx 262
 Two source trees, side by side, both made from the `ncx` engine of Strata: [`ncx`](../engine/src/nemochonk/ncx) (CUDA for NVIDIA cards, plus the opt-in `-DNCX_HIP_C2=ON` HIP build for Linux AMD Navi 10) and [`ncx_amd`](../engine/src/nemochonk/ncx_amd) for the RX 7900 XTX.
 
 - **NVIDIA**: the three weight formats of C2-Lite that Strata does not read (Q2_K, Q5_K and Q6_K), new kernels for the mixes of formats of these files, on the card and on the processor, experts on the card chosen by the conversation, very long prompts read in parts, and drafts from the MTP block of the C2-Lite file. [How it works](../rtx/HOW-IT-WORKS.md)
-- **AMD**: new kernels to read prompts. The faster writing is by toreanjoel. [What changed](../amd/README.md#what-changed)
+- **AMD**: every kernel of a step is launched ahead, so that the card no longer waits for the processor, and new kernels read the prompts and write. They build on the first writing kernels of toreanjoel. [What changed](../amd/README.md#what-changed)
 - **The server** got a few corrections for this model. [The list](../rtx/HOW-IT-WORKS.md#6-server)
 
-The code was written with Claude (Anthropic). Each kernel was compared with a reference, and read again by a model from another vendor. The AMD writing code is by toreanjoel: on the emulator, its kernels give the same bits as the ones they replace. The README of Strata is [unchanged](../README.md).
+The code was written with Claude (Anthropic). Each kernel was compared with a reference. Those for NVIDIA cards were also read again by a model from another vendor. The README of Strata is [unchanged](../README.md).
 
 ## Thanks
 
 - [Niko1221](https://github.com/Niko1221/Strata) and everyone who works on Strata. The engine, the server and the chat page are theirs. If this fork is useful to you, [support them](https://github.com/sponsors/Niko1221).
-- [toreanjoel](https://github.com/toreanjoel), who ran the AMD engine on a real card and made it write faster.
+- [toreanjoel](https://github.com/toreanjoel), who ran the AMD engine on a real card for the first time and wrote the first kernels that made it write faster.
 - gingertonik and LeandrosCatania ([#10480](https://github.com/Niko1221/Strata/issues/10480)) and brandostrong ([#10579](https://github.com/Niko1221/Strata/pull/10579)), who first showed that Strata's server can read long prompts in wide passes. The code here is another one, the idea is theirs.
 - [ISTA-DASLab](https://huggingface.co/ISTA-DASLab) and [nivhypyr](https://huggingface.co/nivhypyr) for the model files, and [Mistral AI](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) for the model.
 - [llama.cpp](https://github.com/ggml-org/llama.cpp), the reference for every check. None of its code is in the engine paths added here.

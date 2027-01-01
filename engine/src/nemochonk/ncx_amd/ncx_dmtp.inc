@@ -24,6 +24,7 @@ static inline ncx::MtpLmHeadView make_lm_view(const QLin& w) {
     v.sd = w.sd;
     v.su = w.su;
     v.bf = w.bf;
+    v.two_plane = w.two_plane;
     return v;
 }
 
@@ -72,34 +73,46 @@ bool Engine::load_dmtp(const std::string& path) {
     m.norm_e = up_bf16("mtp_norm_e.weight", 1, H);
     m.norm_h = up_bf16("mtp_norm_h.weight", 1, H);
     m.norm_out = up_bf16("mtp_norm.weight", 1, H);
-    // Split mtp_linear [H, 2*H] into W_e [H, H] and W_h [H, H] in-place on GPU (zero extra steady VRAM!)
-    {
-        QLin lin_full = up_q("mtp_linear.weight", H, 2 * H);
-        if (!lin_full.q || !lin_full.sc) {
-            std::fprintf(stderr, "dmtp5: expected S8_K mtp_linear.weight\n");
-            return false;
-        }
-        m.lin_e.N = H; m.lin_e.K = H; m.lin_e.code = ncx::C_S8_K; m.lin_e.fwht = lin_full.fwht;
-        m.lin_h.N = H; m.lin_h.K = H; m.lin_h.code = ncx::C_S8_K; m.lin_h.fwht = lin_full.fwht;
-        m.lin_e.q = dalloc<int8_t>((size_t)H * H);
-        m.lin_e.sc = dalloc<float>((size_t)H * (H / 64));
-        m.lin_h.q = dalloc<int8_t>((size_t)H * H);
-        m.lin_h.sc = dalloc<float>((size_t)H * (H / 64));
-        ncx::launch_split_q8_cols(lin_full.q, lin_full.sc, m.lin_e.q, m.lin_e.sc, m.lin_h.q, m.lin_h.sc, H, H, st);
-        CK(cudaStreamSynchronize(st));
-        CK(cudaFree(lin_full.q));
-        CK(cudaFree(lin_full.sc));
-    }
     Layer& l = m.l;
     const std::string p = "mtp_layers.0.";
     l.mixer = 2;
     l.ffn = 2;
+    // The matrices of the older kernels, 90 MiB. ncx_r3_draft.hpp has copies of its own.
+    auto older = [&]() -> bool {
+        P = &m.pack;
+        // Split mtp_linear [H, 2*H] into W_e [H, H] and W_h [H, H] in-place on GPU (zero extra steady VRAM!)
+        {
+            QLin lin_full = up_q("mtp_linear.weight", H, 2 * H);
+            if (!lin_full.q || !lin_full.sc) {
+                std::fprintf(stderr, "dmtp5: expected S8_K mtp_linear.weight\n");
+                return false;
+            }
+            m.lin_e.N = H; m.lin_e.K = H; m.lin_e.code = ncx::C_S8_K; m.lin_e.fwht = lin_full.fwht;
+            m.lin_h.N = H; m.lin_h.K = H; m.lin_h.code = ncx::C_S8_K; m.lin_h.fwht = lin_full.fwht;
+            m.lin_e.q = dalloc<int8_t>((size_t)H * H);
+            m.lin_e.sc = dalloc<float>((size_t)H * (H / 64));
+            m.lin_h.q = dalloc<int8_t>((size_t)H * H);
+            m.lin_h.sc = dalloc<float>((size_t)H * (H / 64));
+            ncx::launch_split_q8_cols(lin_full.q, lin_full.sc, m.lin_e.q, m.lin_e.sc, m.lin_h.q, m.lin_h.sc, H, H, st);
+            CK(cudaStreamSynchronize(st));
+            CK(cudaFree(lin_full.q));
+            CK(cudaFree(lin_full.sc));
+        }
+        Dsa& d = l.dsa;
+        d.wq = up_q(p + "attention.wq.weight", ATT_HEADS * ATT_HD, H);
+        d.wk = up_bf16(p + "attention.wk.weight", ATT_HD, H);
+        d.wv = up_bf16(p + "attention.wv.weight", ATT_HD, H);
+        d.wo = up_q(p + "attention.wo.weight", H, ATT_HEADS * ATT_HD);
+        l.gate = up_bf16(p + "gate.weight", NEXP, H);
+        l.down = up_bf16(p + "routed_expert_down_proj.weight", LAT, H);
+        l.up = up_bf16(p + "routed_expert_up_proj.weight", H, LAT);
+        l.sh_w1 = up_q(p + "shared_experts.w1.weight", IDIM, H);
+        l.sh_w2 = up_q(p + "shared_experts.w2.weight", H, IDIM);
+        P = &pack;
+        return true;
+    };
     l.attn_norm = up_bf16(p + "attention_norm.weight", 1, H);
     Dsa& d = l.dsa;
-    d.wq = up_q(p + "attention.wq.weight", ATT_HEADS * ATT_HD, H);
-    d.wk = up_bf16(p + "attention.wk.weight", ATT_HD, H);
-    d.wv = up_bf16(p + "attention.wv.weight", ATT_HD, H);
-    d.wo = up_q(p + "attention.wo.weight", H, ATT_HEADS * ATT_HD);
     // Indexer-free MTP: skip all 7 attention.indexer.* tensors and full max_ctx BF16 kc/vc/ikc;
     // allocate bounded power-of-2 symmetric-INT8 NoPE KV ring instead (~4 MiB @ 8K, ~8 MiB @ 16K).
     m.kc_i8 = dalloc<int8_t>((size_t)m.W_mtp * ATT_HD, &bytes_state);
@@ -110,16 +123,12 @@ bool Engine::load_dmtp(const std::string& path) {
     CK(cudaMallocHost(&m.h_ring_meta, sizeof(ncx::MtpRingMeta)));
     l.ffn_norm = up_bf16(p + "ffn_norm.weight", 1, H);
     l.sc_norm = up_bf16(p + "shortcut_moe_pre_norm.weight", 1, H);
-    l.gate = up_bf16(p + "gate.weight", NEXP, H);
     l.router_bias = up_f32(p + "router_biases", NEXP);
-    l.down = up_bf16(p + "routed_expert_down_proj.weight", LAT, H);
-    l.up = up_bf16(p + "routed_expert_up_proj.weight", H, LAT);
-    l.sh_w1 = up_q(p + "shared_experts.w1.weight", IDIM, H);
-    l.sh_w2 = up_q(p + "shared_experts.w2.weight", H, IDIM);
     // Omit 4-slot LoRA / LiteTree adapter tensors (~6.2 MiB saved): chained autoregressive depth 2-3 runs directly on mtp_layers.0!
     // Hot-64 MXFP4-only MTP experts (~204 MiB instead of 939 MiB, zero S2_E8P / FWHT in MTP)
     int n_loaded_exp = 0;
     size_t mtp_exp_bytes = 0;
+    std::vector<uint8_t> there;  // the experts that are on the card, empty = all
     {
         if (m.pack.experts.size() != (size_t)NEXP) {
             std::fprintf(stderr, "dmtp5: expected %d experts, found %zu\n", NEXP, m.pack.experts.size());
@@ -174,6 +183,7 @@ bool Engine::load_dmtp(const std::string& path) {
                 h_mask[(size_t)e] = 1;
             }
             n_loaded_exp = (int)keep.size();
+            there = h_mask;
             m.d_res_mask = dalloc<uint8_t>((size_t)NEXP, &bytes_experts);
             CK(cudaMemcpy(m.d_res_mask, h_mask.data(), (size_t)NEXP, cudaMemcpyHostToDevice));
         } else {
@@ -263,6 +273,8 @@ bool Engine::load_dmtp(const std::string& path) {
         CK(cudaMallocHost(&m.h_ctx_rows, (size_t)Mtp::PROXY_CTX * sizeof(int32_t)));
         CK(cudaMallocHost(&m.h_ctx_toks, (size_t)Mtp::PROXY_CTX * sizeof(int32_t)));
         m.d_proxy_out = dalloc<ncx::MtpProxyResult>(1);
+        m.d_head_pick = dalloc<ncx::MtpHeadPick>(1);
+        CK(cudaMemset(m.d_head_pick, 0, sizeof(ncx::MtpHeadPick)));
         CK(cudaMallocHost(&m.h_proxy_out, sizeof(ncx::MtpProxyResult)));
 
         // Initialize unused context slots to -1 and pack all 16,384 base rows straight from lm_head.q/sc
@@ -275,15 +287,29 @@ bool Engine::load_dmtp(const std::string& path) {
         CK(cudaStreamSynchronize(st));
         CK(cudaFree(d_base_toks));
     }
+#if defined(STRATA_USE_HIP)
+    if (io.usable() && embed_t->code == ncx::C_BF16) {
+        const double tr = now_s();
+        size_t nb = 0;
+        if (m.r3d.load(m.pack, m.W_mtp, lm_head.code == ncx::C_Q4_K && !lm_head.fwht ? lm_head.raw : nullptr, m.d_dvocab, m.d_proxy_codes, m.d_proxy_scales, Mtp::PROXY_TILES, CLAMP, ROUTED_SCALE, there.empty() ? nullptr : there.data(), &nb)) {
+            m.r3d.lm_2p = lm_head.two_plane;
+            std::fprintf(stderr, "[ncx] drafter in the cache of the card: %.1f MiB, ready in %.1f s\n", nb / 1048576.0, now_s() - tr);
+        }
+    }
+    if (!m.r3d.ready || m.older_kernels)
+#endif
+        if (!older()) return false;
     m.pack.release_sec1();
     m.scratch_rows = std::max(8, std::min(Tmax, 128));
     const size_t T = (size_t)m.scratch_rows;
-    m.pe = dalloc<bf16>(T * H);
-    m.ph = dalloc<bf16>(T * H);
-    m.u0_e = dalloc<bf16>(T * H);
-    m.u0 = dalloc<bf16>(T * H);
-    m.u1 = dalloc<bf16>(T * H);
-    m.out = dalloc<bf16>(T * H);
+    if (!m.r3d.ready || m.older_kernels) {
+        m.pe = dalloc<bf16>(T * H);
+        m.ph = dalloc<bf16>(T * H);
+        m.u0_e = dalloc<bf16>(T * H);
+        m.u0 = dalloc<bf16>(T * H);
+        m.u1 = dalloc<bf16>(T * H);
+        m.out = dalloc<bf16>(T * H);
+    }
     m.h_prev = dalloc<bf16>(H);
     m.out_b = dalloc<bf16>(H);
     m.u0_anchor = dalloc<bf16>(H);
@@ -291,7 +317,7 @@ bool Engine::load_dmtp(const std::string& path) {
 #if defined(STRATA_USE_HIP)
     // On HIP, MTP hipGraphs are ON by default (cuts ~105 WDDM/ROCm launches per draft cycle); dual-stream remains opt-in until A/B-proven per gen.
     if (const char* mg = std::getenv("NCX_MTP_GRAPH")) m.mtp_graphs_on = (std::atoi(mg) != 0);
-    else m.mtp_graphs_on = use_graph && acfg.graphs && !(std::getenv("NCX_MTP_NO_GRAPH") && std::atoi(std::getenv("NCX_MTP_NO_GRAPH")) != 0);
+    else m.mtp_graphs_on = !(io.usable() && ncx::mtp_head_host_ok(make_lm_view(lm_head))) && use_graph && acfg.graphs && !(std::getenv("NCX_MTP_NO_GRAPH") && std::atoi(std::getenv("NCX_MTP_NO_GRAPH")) != 0);
     m.mtp_dual_stream = (st2 != nullptr) && (std::getenv("NCX_MTP_DUAL") && std::atoi(std::getenv("NCX_MTP_DUAL")) != 0);
 #else
     m.mtp_graphs_on = use_graph && acfg.graphs && !(std::getenv("NCX_MTP_NO_GRAPH") && std::atoi(std::getenv("NCX_MTP_NO_GRAPH")) != 0);
@@ -303,6 +329,7 @@ bool Engine::load_dmtp(const std::string& path) {
         if (L2.mixer != 1) continue;
         Gdp& g = L2.gdp;
         if (!g.ver_fused) g.ver_fused = dalloc<bf16>((size_t)HIST_SLOTS * GDP_FUSED, &bytes_state);
+        g.order = (int)cdesc.size();
         cdesc.push_back({g.ver_fused, g.q_conv, g.k_conv, g.v_conv, g.conv_w, g.A_log, g.dt_bias, g.ssm});
     }
     m.n_gdp_commit = (int)cdesc.size();
@@ -370,8 +397,16 @@ void Engine::mtp_flush_ctx() {
     const int n = (int)std::min<size_t>(m.pend_rows.size(), (size_t)Mtp::PROXY_CTX);
     std::memcpy(m.h_ctx_rows, m.pend_rows.data(), (size_t)n * sizeof(int32_t));
     std::memcpy(m.h_ctx_toks, m.pend_toks.data(), (size_t)n * sizeof(int32_t));
-    CK(cudaMemcpyAsync(m.d_ctx_rows, m.h_ctx_rows, (size_t)n * sizeof(int32_t), cudaMemcpyHostToDevice, st));
-    CK(cudaMemcpyAsync(m.d_ctx_toks, m.h_ctx_toks, (size_t)n * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+#if defined(STRATA_USE_HIP)
+    if (io.usable()) {
+        io.up(m.d_ctx_rows, m.h_ctx_rows, (size_t)n * sizeof(int32_t), st);
+        io.up(m.d_ctx_toks, m.h_ctx_toks, (size_t)n * sizeof(int32_t), st);
+    } else
+#endif
+    {
+        CK(cudaMemcpyAsync(m.d_ctx_rows, m.h_ctx_rows, (size_t)n * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(m.d_ctx_toks, m.h_ctx_toks, (size_t)n * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+    }
     ncx::launch_mtp_proxy_pack_rows(make_lm_view(lm_head), m.d_ctx_rows, m.d_ctx_toks, n,
                                     m.d_dvocab, m.d_proxy_codes, m.d_proxy_scales, st);
     m.pend_rows.clear();
@@ -398,6 +433,15 @@ void Engine::mtp_step_graph_body(const bf16* h_in, bf16* h_out, bool reuse_row) 
     Mtp& m = mtp;
     Layer& l = m.l;
     Dsa& d = l.dsa;
+    const ncx::MtpRingMeta* ring = m.d_ring_meta;
+    int ring_pos = 0, ring_lo = 0;
+#if defined(STRATA_USE_HIP)
+    if (!m.mtp_graphs_on && io.usable()) {  // no graph: the position is an argument of the kernels
+        ring = nullptr;
+        ring_pos = m.h_ring_meta->pos;
+        ring_lo = m.h_ring_meta->pos_lo;
+    }
+#endif
     const bool dual = m.mtp_dual_stream && (st2 != nullptr);
     const bool qlin_dual_ok = dual && (ncx::gemv_dm_supported(H) || (use_fused && ncx::gemv_fused_supported(H)));
 
@@ -420,6 +464,8 @@ void Engine::mtp_step_graph_body(const bf16* h_in, bf16* h_out, bool reuse_row) 
             qlin(m.lin_h, m.ph, 1, m.u0);
         }
         nc_add_bf16(m.u0, m.u0_e, m.u0, H, st);
+        stamp("d_in");
+        if (!ring) kick();
     }
 
     const bf16* u0_ptr = reuse_row ? m.u0_anchor : m.u0;
@@ -448,16 +494,20 @@ void Engine::mtp_step_graph_body(const bf16* h_in, bf16* h_out, bool reuse_row) 
         nc_bf16_linear(cb, d_normed, d.wk, d_dsa_k, 1, ATT_HD, H, st);
         nc_bf16_linear(cb, d_normed, d.wv, d_dsa_v, 1, ATT_HD, H, st);
         ncx::launch_mtp_kv_ring_append(d_dsa_k, d_dsa_v, m.kc_i8, m.vc_i8, m.ks_f32, m.vs_f32,
-                                       m.d_ring_meta, 0, 1, m.W_mtp, st);
+                                       ring, ring_pos, 1, m.W_mtp, st);
+        stamp("d_kv");
     }
     qlin(d.wq, x_attn_ptr, 1, d_dsa_q);
     ncx::launch_mtp_mqa_ring(d_dsa_q, m.kc_i8, m.vc_i8, m.ks_f32, m.vs_f32,
-                             m.d_ring_meta, 0, 0, 1, m.W_mtp, 16, d_split_o, d_split_ml, d_dsa_o, st);
+                             ring, ring_pos, ring_lo, 1, m.W_mtp, 16, d_split_o, d_split_ml, d_dsa_o, st);
+    stamp("d_attn");
+    if (!ring) kick();
     qlin(d.wo, d_dsa_o, 1, d_mixer);
     nc_add_bf16(u0_ptr, d_mixer, m.u1, H, st);
     nc_rmsnorm_bf16(m.u1, l.ffn_norm, d_ffn_in, 1, H, EPS, st);
     qlin(l.sh_w1, d_ffn_in, 1, d_shared_inter);
     qlin_act(l.sh_w2, d_shared_inter, 1, d_shared_out);
+    stamp("d_shared");
 
     if (dual) {
         CK(cudaStreamWaitEvent(st, ev_join, 0));
@@ -467,19 +517,123 @@ void Engine::mtp_step_graph_body(const bf16* h_in, bf16* h_out, bool reuse_row) 
         ncx::launch_mtp_router_topk(d_router, l.router_bias, m.d_res_mask, d_topk_ids, d_topk_wts,
                                     1, NEXP, m.topk, ROUTED_SCALE, m.router_mode, st);
         nc_bf16_linear(cb, d_shortcut, l.down, d_latent, 1, LAT, H, st);
+        stamp("d_router");
         ncx::set_gguf_iq_experts(false);
         ncx::launch_routed_experts(m.d_exp, d_topk_ids, d_topk_wts, d_latent, 1, m.topk, CLAMP, d_e8p, xs, d_zroute, st);
         ncx::set_gguf_iq_experts(pack.is_gguf);
         nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, 1, LAT, EPS, st);
         nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, 1, H, LAT, st);
+        stamp("d_experts");
     }
 
     ncx::launch_mtp_res3_rmsnorm(m.u1, d_shared_out, d_routed_out, m.norm_out, h_out, 1, H, EPS, st);
+#if defined(STRATA_USE_HIP)
+    if (!ring && ncx::mtp_head_host_ok(make_lm_view(lm_head))) {
+        ncx::launch_mtp_proxy_head_host(h_out, lm_head.fwht, make_lm_view(lm_head), m.d_dvocab, m.d_proxy_codes, m.d_proxy_scales, Mtp::PROXY_TILES,
+                                        m.d_proxy_xrot, m.d_proxy_act, m.d_proxy_tm, m.d_proxy_tz, m.d_proxy_cval, m.d_proxy_crow, m.d_head_pick, io.draft_box(), io.draft_tag(), st);
+        stamp("d_exact");
+        return;
+    }
+#endif
     ncx::launch_mtp_proxy_head(h_out, lm_head.fwht, make_lm_view(lm_head),
                                m.d_dvocab, m.d_proxy_codes, m.d_proxy_scales, Mtp::PROXY_TILES,
                                m.d_proxy_xrot, m.d_proxy_act, m.d_proxy_tm, m.d_proxy_tz,
                                m.d_proxy_cval, m.d_proxy_crow, m.d_proxy_out, st);
+    stamp("d_head");
 }
+
+#if defined(STRATA_USE_HIP)
+void Engine::r3_queue(const bf16* hid, int rows, int pos, bool commit) {
+    Mtp& m = mtp;
+    if (pp_on) pp_end();
+    mtp_flush_ctx();
+    m.mpos_lo = std::max(m.mpos_lo, pos + rows - m.W_mtp);
+    m.ring_max_written = std::max(m.ring_max_written, pos + rows);
+    ncx::R3Draft::Commit c;
+    if (commit) c = {m.d_gdp_commit, m.n_gdp_commit, GDP_HEADS, -1e30f};
+    m.r3_next = io.draft_ticket();
+    m.r3d.queue(reinterpret_cast<const uint16_t*>(hid), rows, pos, m.mpos_lo, m.r3_ring(), m.topk, c, draw.draft(), reinterpret_cast<ncx::r3d::Picked*>(io.draft_box()), m.r3_next.tag,
+                {st, ahead.sx ? ahead.sx : st, ahead.sc ? ahead.sc : st, io.kicker()}, [&](const int32_t* ids, const float* wts, const uint16_t* lat, uint16_t* out, int K, cudaStream_t q) {
+                    ncx::set_gguf_iq_experts(false);
+                    ncx::launch_routed_experts(m.d_exp, ids, wts, reinterpret_cast<const bf16*>(lat), 1, K, CLAMP, d_e8p, xs, reinterpret_cast<bf16*>(out), q);
+                    ncx::set_gguf_iq_experts(pack.is_gguf);
+                });
+}
+void Engine::r3_release(const int* toks, int rows, bool live, int commit) {
+    mtp.r3d.release(rows, live, commit, [&](int i) { return emb_host.data() + (size_t)toks[i] * emb_row_bytes; });
+    mtp.r3_run = mtp.r3_next;
+}
+ncx::MtpProxyResult Engine::r3_result() {
+    const ncx::MtpDraftBox r = io.draft_wait(mtp.r3_run, st);
+    return {r.tok, r.prob, 0.f, r.row};
+}
+void Engine::r3_argmax(int rows, int* out, bool commit) {
+    io.pick(d_logits, VOCAB, rows, draw, pos - rows + 1, st);
+    io.submit(st);
+    // A window that was not launched ahead has sent its missing experts through one more queue, and the card may run that one in turns with those the drafter is about to close.
+    if (!ahead.live) picked(rows, out);
+    r3_queue(d_final_h, rows, mtp.mpos, commit);
+    if (ahead.live) picked(rows, out);
+}
+void Engine::r3_pick_argmax(int rows, int* out, bool commit) {
+    if (head_pick_ok(rows)) {
+        unsigned long long* out_ptr = nullptr;
+        const uint32_t tag = io.begin_head_pick(out_ptr);
+        if (ncx::launch_r3_head_pick(lm_head.raw, r3head, d_final_h, rows, d_logits, draw, (uint32_t)(pos - rows + 1), out_ptr, tag, st)) {
+            if (stamp_on) pmark("lm_head");
+            io.submit(st);
+            if (!ahead.live) picked(rows, out);
+            r3_queue(d_final_h, rows, mtp.mpos, commit);
+            if (ahead.live) picked(rows, out);
+            return;
+        }
+    }
+    logits(0, rows);
+    r3_argmax(rows, out, commit);
+}
+void Engine::mtp_cells_r3(const int* toks, const bf16* hid, int rows, int pos) {  // no more rows than d_emb has
+    Mtp& m = mtp;
+    embed_rows(toks, rows);
+    const uint16_t* h = reinterpret_cast<const uint16_t*>(hid);
+    m.r3d.cells(reinterpret_cast<const uint16_t*>(d_emb), h, h + H, rows, pos, m.r3_ring(), st);
+    m.mpos_lo = std::max(m.mpos_lo, pos + rows - m.W_mtp);
+    m.ring_max_written = std::max(m.ring_max_written, pos + rows);
+}
+// What the rows [o, o + T) of a text of n tokens leave to the drafter, their final hidden states being in d_final_h. The cell p is made of the token p + 1 and of the hidden state of p;
+// the one of the row o - 1 is h_prev. The cells that would leave the ring before the end of the text are skipped: only the position moves.
+void Engine::mtp_read_r3(const int* text, int o, int T, int n, bool& have_prev) {
+    Mtp& m = mtp;
+    const int lo = std::max(have_prev ? o - 1 : o, n - 1 - m.W_mtp), hi = std::min(o + T, n) - 1;
+    if (lo < hi) {
+        if (m.mpos < lo) { m.mpos = lo; m.mpos_lo = std::max(m.mpos_lo, lo); }
+        const int rows = hi - lo;
+        const bf16* emb = d_emb + (size_t)(lo + 1 - o) * H;
+        if (emb_ids != text + o || emb_n != T) {  // forward() leaves the vectors of its tokens there, but for a long read (the last rows only) or a short one (by windows)
+            embed_rows(text + lo + 1, rows);
+            emb = d_emb;
+        }
+        const bf16* h = lo < o ? d_final_h : d_final_h + (size_t)(lo + 1 - o) * H;  // the hidden state of the cell lo + 1
+        m.r3d.cells(reinterpret_cast<const uint16_t*>(emb), reinterpret_cast<const uint16_t*>(lo < o ? m.h_prev : h - H), reinterpret_cast<const uint16_t*>(h), rows, m.mpos, m.r3_ring(), st);
+        m.mpos += rows;
+        m.mpos_lo = std::max(m.mpos_lo, m.mpos - m.W_mtp);
+        m.ring_max_written = std::max(m.ring_max_written, m.mpos);
+    } else if (hi > m.mpos) {
+        m.mpos = hi;
+        m.mpos_lo = std::max(m.mpos_lo, hi);
+    }
+    copy_row(m.h_prev, d_final_h + (size_t)(T - 1) * H);
+    have_prev = true;
+}
+void Engine::mtp_settle_r3(bool all) {
+    Mtp& m = mtp;
+    m.r3d.fix();
+    if (m.pend.n > 0) {
+        if (!all) copy_row(m.h_prev, d_final_h + (size_t)(m.pend.n - 1) * H);
+        m.mpos += m.pend.n - (all ? 0 : 1);
+    }
+    m.pend.n = 0;
+}
+#endif
 
 // Execute one Fast Partial-MTP draft step (graph-captured, 0 mid-draft CPU syncs):
 //   step_kind 0: Pass 1 from (tok, h_prev) -> out
@@ -508,7 +662,20 @@ ncx::MtpProxyResult Engine::mtp_draft_step(const int* tok_or_null, int cell_pos,
     m.h_ring_meta->pos_lo = m.mpos_lo;
     m.h_ring_meta->n_tiles = Mtp::PROXY_TILES;
     m.h_ring_meta->pad = 0;
+#if defined(STRATA_USE_HIP)
+    if (!m.mtp_graphs_on && io.usable() && ncx::mtp_head_host_ok(make_lm_view(lm_head))) {
+        stamp("d_up");
+        const double t0 = now_s();
+        mtp_step_graph_body(h_in, h_out, reuse_row);
+        const double t1 = now_s();
+        const ncx::MtpDraftBox r = io.draft_wait(st);
+        ht_add("draft step: launches", t1 - t0);
+        ht_add("draft step: wait", now_s() - t1);
+        return {r.tok, r.prob, 0.f, r.row};
+    }
+#endif
     CK(cudaMemcpyAsync(m.d_ring_meta, m.h_ring_meta, sizeof(ncx::MtpRingMeta), cudaMemcpyHostToDevice, st));
+    if (!m.mtp_graphs_on) stamp("d_up");
     if (m.mtp_graphs_on) {
         if (!*ge) {
             CK(cudaStreamSynchronize(st));
@@ -574,6 +741,13 @@ void Engine::mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* 
 }
 
 void Engine::argmax_rows(int n, int* out) {
+#if defined(STRATA_USE_HIP)
+    if (n <= ncx::IO_ROWS && io.usable()) {
+        io.pick(d_logits, VOCAB, n, draw, pos - n + 1, st);
+        picked(n, out);
+        return;
+    }
+#endif
     for (int i = 0; i < n; ++i) nc_argmax_f32(d_logits + (size_t)i * VOCAB, VOCAB, d_amax_id + i, d_amax_val + i, st);
     int32_t r[8] = {};
     CK(cudaMemcpyAsync(r, d_amax_id, (size_t)n * 4, cudaMemcpyDeviceToHost, st));
@@ -583,6 +757,9 @@ void Engine::argmax_rows(int n, int* out) {
 
 // greedy generation; use_spec=false is the plain T=1 path (same entry point so the two can be compared)
 int Engine::spec_generate(const std::vector<int>& prompt, int max_new, std::vector<int>& out, bool use_spec) {
+#if defined(STRATA_USE_HIP)
+    mtp.r3d.ready = false;  // this older command keeps the older kernels
+#endif
     Mtp& m = mtp;
     const int EOS = 2;
     reset();
@@ -633,8 +810,7 @@ int Engine::spec_generate(const std::vector<int>& prompt, int max_new, std::vect
     if (!use_spec) {
         while ((int)out.size() < max_new && y_cur != EOS) {
             forward(&y_cur, 1);
-            logits(0, 1);
-            y_cur = argmax_row0();
+            y_cur = pick_row0(0);
             out.push_back(y_cur);
         }
         return (int)out.size();
@@ -666,9 +842,8 @@ int Engine::spec_generate(const std::vector<int>& prompt, int max_new, std::vect
         record_hist = true;
         forward(vt.data(), K + 1);
         record_hist = false;
-        logits(0, K + 1);
         int am[8];
-        argmax_rows(K + 1, am);
+        pick_rows(0, K + 1, am);
         int n_acc = 0;
         while (n_acc < K && am[n_acc] == chain[(size_t)n_acc]) ++n_acc;
         // emit accepted drafts and the bonus target token

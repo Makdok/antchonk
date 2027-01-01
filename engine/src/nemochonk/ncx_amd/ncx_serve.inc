@@ -59,59 +59,143 @@ static bool ncx_imgs_match_live(const std::vector<NcxImgSig>& c_imgs, const std:
     return true;
 }
 
+// The recurrent states of a checkpoint, per GDP layer: q_conv, k_conv, v_conv, ssm; then the hidden of its last token, for the drafter. Shared: a parked conversation and the live one
+// can hold the same.
+struct NcxBlob {
+    explicit NcxBlob(size_t bytes) : p(new uint8_t[bytes]), n(bytes) {}
+    std::unique_ptr<uint8_t[]> p;  // not zeroed
+    size_t n;
+};
+
 struct NcxCkpt {
     std::vector<int> toks;      // tokens covered by the state (size == pos)
-    std::vector<uint8_t> blob;  // per GDP layer: q_conv, k_conv, v_conv, ssm
+    std::shared_ptr<NcxBlob> blob;
     std::vector<NcxImgSig> imgs;  // complete images whose [IMG] placeholders lie inside toks
     uint64_t used = 0;
     // MTP drafter state (sp-draft): its K/V cells are positional like the trunk KV (cell j = token j+1 paired with the hidden of j), so a
     // checkpoint only needs the hidden of its last token. mtp_ok == the MTP cells cover exactly [0, toks.size()-1) when it was saved.
     bool mtp_ok = false;
-    std::vector<uint16_t> hprev;
+    size_t bytes() const { return (blob ? blob->n : 0) + toks.size() * sizeof(int); }
 };
 
 static size_t ncx_ckpt_layer_bytes() { return (size_t)(DQ + DK + DV) * 3 * 2 + (size_t)GDP_HEADS * GDP_V * GDP_QK * 4; }
+static size_t ncx_ckpt_bytes(const Engine& e) {
+    size_t n = 0;
+    for (const auto& l : e.L) if (l.mixer == 1) n += ncx_ckpt_layer_bytes();
+    return n + (size_t)H * 2;
+}
 
-static void ncx_ckpt_save(Engine& e, NcxCkpt& c, const uint8_t* staged = nullptr) {  // staged: the GDP states are in host memory already (taken inside a super-batch)
-    c.blob.resize(ncx_ckpt_layer_bytes() * 32);
-    size_t off = 0;
-    for (auto& l : e.L) {
-        if (l.mixer != 1) continue;
-        if (off + ncx_ckpt_layer_bytes() > c.blob.size()) c.blob.resize(off + ncx_ckpt_layer_bytes());
-        uint8_t* b = c.blob.data() + off;
-        if (staged) { std::memcpy(b, staged + off, ncx_ckpt_layer_bytes()); off += ncx_ckpt_layer_bytes(); continue; }
-        CK(cudaMemcpyAsync(b, l.gdp.q_conv, (size_t)DQ * 6, cudaMemcpyDeviceToHost, e.st));
-        CK(cudaMemcpyAsync(b + (size_t)DQ * 6, l.gdp.k_conv, (size_t)DK * 6, cudaMemcpyDeviceToHost, e.st));
-        CK(cudaMemcpyAsync(b + (size_t)(DQ + DK) * 6, l.gdp.v_conv, (size_t)DV * 6, cudaMemcpyDeviceToHost, e.st));
-        CK(cudaMemcpyAsync(b + (size_t)(DQ + DK + DV) * 6, l.gdp.ssm, (size_t)GDP_HEADS * GDP_V * GDP_QK * 4, cudaMemcpyDeviceToHost, e.st));
-        off += ncx_ckpt_layer_bytes();
+// The states between the card and pinned memory, in one pass of a kernel. As 130 copies from and to pageable memory, Windows took 60 ms to bring them back and 40 ms to save them, for
+// every message. Two places, used in turn: what was saved last, the end of a prompt and the end of its answer, is still there when the next message goes on from one of them.
+class NcxStage {
+public:
+    explicit NcxStage(Engine& e) : e(e) {}
+    // Queued on the stream of the trunk: the blob is filled by settle() at the latest, never on the way to a token.
+    void save(const std::shared_ptr<NcxBlob>& b) {
+        CK(cudaStreamSynchronize(e.st));  // the states of the last window are there
+        Place& p = take();
+        move(p, true);
+        CK(cudaEventRecord(p.done, e.st));
+        p.blob = b;
+        p.pending = true;
     }
-    c.blob.resize(off);
+    void load(const std::shared_ptr<NcxBlob>& b) {
+        Place* p = place[0].blob == b ? &place[0] : place[1].blob == b ? &place[1] : nullptr;
+        if (!p) {
+            p = &take();
+            std::memcpy(p->h, b->p.get(), b->n);
+            p->blob = b;
+        }
+        move(*p, false);
+        CK(cudaStreamSynchronize(e.st));
+    }
+    void settle() {
+        for (Place& p : place) finish(p);
+    }
+
+private:
+    struct Place {
+        uint8_t *h = nullptr, *d = nullptr;  // as the host sees it, as the card does (nullptr: it does not)
+        cudaEvent_t done = nullptr;
+        std::shared_ptr<NcxBlob> blob;       // whose states are here
+        bool pending = false;                // and not in the blob yet
+    };
+    Engine& e;
+    Place place[2];
+    int turn = 0;
+
+    void finish(Place& p) {
+        if (!p.pending) return;
+        CK(cudaEventSynchronize(p.done));
+        std::memcpy(p.blob->p.get(), p.h, p.blob->n);
+        p.pending = false;
+    }
+    Place& take() {
+        Place& p = place[turn ^= 1];
+        finish(p);
+        p.blob.reset();
+        if (!p.h) {
+            const size_t n = ncx_ckpt_bytes(e);
+            void* dev = nullptr;
+            if (cudaHostAlloc((void**)&p.h, n, cudaHostAllocMapped) != cudaSuccess) { (void)cudaGetLastError(); p.h = new uint8_t[n]; }
+            else if (cudaHostGetDevicePointer(&dev, p.h, 0) == cudaSuccess) p.d = static_cast<uint8_t*>(dev);
+            else (void)cudaGetLastError();
+            CK(cudaEventCreateWithFlags(&p.done, cudaEventDisableTiming));
+        }
+        return p;
+    }
+    void move(Place& p, bool out) {  // out: from the card
+        struct Piece { uint8_t* card; size_t at, n; };
+        std::vector<Piece> list;
+        size_t off = 0;
+        auto piece = [&](void* x, size_t n) {
+            if (x) list.push_back(Piece{static_cast<uint8_t*>(x), off, n});
+            off += n;
+        };
+        for (auto& l : e.L) {
+            if (l.mixer != 1) continue;
+            piece(l.gdp.q_conv, (size_t)DQ * 6);
+            piece(l.gdp.k_conv, (size_t)DK * 6);
+            piece(l.gdp.v_conv, (size_t)DV * 6);
+            piece(l.gdp.ssm, (size_t)GDP_HEADS * GDP_V * GDP_QK * 4);
+        }
+        piece(e.mtp.loaded ? e.mtp.h_prev : nullptr, (size_t)H * 2);
+        for (size_t i = 0; i < list.size();) {
+            const int n = (int)std::min<size_t>(list.size() - i, ncx::SLAB_COPIES);
+            ncx::SlabCopy c[ncx::SLAB_COPIES];
+            for (int k = 0; p.d && k < n; ++k) {
+                const Piece& x = list[i + (size_t)k];
+                uint8_t* const here = p.d + x.at;
+                c[k] = ncx::SlabCopy{out ? x.card : here, out ? here : x.card, (uint32_t)x.n, nullptr, -1};
+            }
+            if (!p.d || !ncx::launch_slab_copies(c, n, e.st))  // the copy engine
+                for (int k = 0; k < n; ++k) {
+                    const Piece& x = list[i + (size_t)k];
+                    if (out) CK(cudaMemcpyAsync(p.h + x.at, x.card, x.n, cudaMemcpyDeviceToHost, e.st));
+                    else CK(cudaMemcpyAsync(x.card, p.h + x.at, x.n, cudaMemcpyHostToDevice, e.st));
+                }
+            i += (size_t)n;
+        }
+    }
+};
+
+static void ncx_ckpt_save(Engine& e, NcxStage& stage, NcxCkpt& c, const uint8_t* staged = nullptr) {  // staged: the GDP states are in host memory already (taken inside a super-batch)
+    c.blob = std::make_shared<NcxBlob>(ncx_ckpt_bytes(e));
     c.mtp_ok = e.mtp.loaded && e.mtp.mpos == e.pos - 1 && e.mtp.mpos >= 0;
-    if (c.mtp_ok) {
-        c.hprev.resize((size_t)H);
-        CK(cudaMemcpyAsync(c.hprev.data(), e.mtp.h_prev, (size_t)H * 2, cudaMemcpyDeviceToHost, e.st));
-    } else c.hprev.clear();
+    if (!staged) { stage.save(c.blob); return; }
+    const size_t n = c.blob->n - (size_t)H * 2;
+    std::memcpy(c.blob->p.get(), staged, n);
+    if (c.mtp_ok) CK(cudaMemcpyAsync(c.blob->p.get() + n, e.mtp.h_prev, (size_t)H * 2, cudaMemcpyDeviceToHost, e.st));
     CK(cudaStreamSynchronize(e.st));
 }
 
-static void ncx_ckpt_restore(Engine& e, const NcxCkpt& c) {
-    size_t off = 0;
-    for (auto& l : e.L) {
-        if (l.mixer != 1) continue;
-        const uint8_t* b = c.blob.data() + off;
-        CK(cudaMemcpyAsync(l.gdp.q_conv, b, (size_t)DQ * 6, cudaMemcpyHostToDevice, e.st));
-        CK(cudaMemcpyAsync(l.gdp.k_conv, b + (size_t)DQ * 6, (size_t)DK * 6, cudaMemcpyHostToDevice, e.st));
-        CK(cudaMemcpyAsync(l.gdp.v_conv, b + (size_t)(DQ + DK) * 6, (size_t)DV * 6, cudaMemcpyHostToDevice, e.st));
-        CK(cudaMemcpyAsync(l.gdp.ssm, b + (size_t)(DQ + DK + DV) * 6, (size_t)GDP_HEADS * GDP_V * GDP_QK * 4, cudaMemcpyHostToDevice, e.st));
-        off += ncx_ckpt_layer_bytes();
-    }
-    if (e.mtp.loaded && c.mtp_ok && c.hprev.size() == (size_t)H) {
-        CK(cudaMemcpyAsync(e.mtp.h_prev, c.hprev.data(), (size_t)H * 2, cudaMemcpyHostToDevice, e.st));
+static void ncx_ckpt_restore(Engine& e, NcxStage& stage, const NcxCkpt& c, bool there = false) {  // there: the card is in this state already
+    if (!there) stage.load(c.blob);
+    if (e.mtp.loaded && c.mtp_ok) {
         e.mtp.mpos = (int)c.toks.size() - 1;
         e.mtp.mpos_lo = std::min(e.mtp.mpos, std::max(e.mtp.mpos_lo, e.mtp.ring_max_written - e.mtp.W_mtp));
+        e.mtp.ring_max_written = e.mtp.mpos;  // mpos_lo says what the cells written further have cost
     }
-    CK(cudaStreamSynchronize(e.st));
     e.pos = (int)c.toks.size();
 }
 
@@ -136,7 +220,7 @@ struct NcxParkedConv {
     uint64_t used = 0;
     size_t total_bytes() const {
         size_t bytes = dsa_kv.size() + mtp_ring.size() + toks.size() * sizeof(int);
-        for (const auto& c : ckpts) bytes += c.blob.size() + c.hprev.size() * 2 + c.toks.size() * sizeof(int);
+        for (const auto& c : ckpts) bytes += c.bytes();
         return bytes;
     }
 };
@@ -161,20 +245,20 @@ static size_t ncx_park_need_bytes(const Engine& e, int len, const std::vector<in
     for (const auto& c : cks) {
         if (c.toks.size() < 16 || c.toks.size() > (size_t)len) continue;
         if (ncx_lcp(c.toks, live, c.toks.size()) < c.toks.size() || !ncx_imgs_match_live(c.imgs, live_imgs)) continue;
-        bytes += c.blob.size() + c.hprev.size() * 2 + c.toks.size() * sizeof(int);
+        bytes += c.bytes();
         if (c.toks.size() == (size_t)len) has_end = true;
         if (c.mtp_ok) need_mtp = true;
     }
     const bool mtp_valid = e.mtp.loaded && e.mtp.mpos == len - 1 && len > 1;
     if (!has_end) {
-        bytes += ncx_ckpt_layer_bytes() * 32 + (size_t)len * sizeof(int);
-        if (mtp_valid) { need_mtp = true; bytes += (size_t)H * 2; }
+        bytes += ncx_ckpt_bytes(e) + (size_t)len * sizeof(int);
+        if (mtp_valid) need_mtp = true;
     }
     if (mtp_valid && need_mtp) bytes += ncx_mtp_ring_bytes(e);
     return bytes;
 }
 
-static void ncx_park_save(Engine& e, NcxParkedConv& p, const std::vector<int>& live, const std::vector<NcxImgSig>& live_imgs,
+static void ncx_park_save(Engine& e, NcxStage& stage, NcxParkedConv& p, const std::vector<int>& live, const std::vector<NcxImgSig>& live_imgs,
                           const std::vector<NcxCkpt>& cks) {
     const int len = e.pos;
     p.saved_len = len;
@@ -192,7 +276,7 @@ static void ncx_park_save(Engine& e, NcxParkedConv& p, const std::vector<int>& l
         NcxCkpt end_c;
         end_c.toks = p.toks;
         end_c.imgs = live_imgs;
-        ncx_ckpt_save(e, end_c);
+        ncx_ckpt_save(e, stage, end_c);
         p.ckpts.push_back(std::move(end_c));
     }
     size_t n_dsa = 0;
@@ -217,7 +301,7 @@ static void ncx_park_save(Engine& e, NcxParkedConv& p, const std::vector<int>& l
     if (mtp_valid) {
         for (const auto& c : p.ckpts) if (c.mtp_ok) { any_mtp = true; break; }
     } else {
-        for (auto& c : p.ckpts) { c.mtp_ok = false; c.hprev.clear(); }
+        for (auto& c : p.ckpts) c.mtp_ok = false;
     }
     if (mtp_valid && any_mtp) {
         p.mtp_mpos = e.mtp.mpos;
@@ -238,7 +322,7 @@ static void ncx_park_save(Engine& e, NcxParkedConv& p, const std::vector<int>& l
     CK(cudaStreamSynchronize(e.st));
 }
 
-static size_t ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt& ck) {
+static size_t ncx_park_restore(Engine& e, NcxStage& stage, const NcxParkedConv& p, const NcxCkpt& ck) {
     const int pc = (int)ck.toks.size();
     e.reset();
     e.mtp.reset_ring(0);
@@ -276,8 +360,8 @@ static size_t ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt&
         e.mtp.ring_max_written = p.mtp_ring_max;
         h2d_bytes += p.mtp_ring.size();
     }
-    ncx_ckpt_restore(e, ck);
-    h2d_bytes += ck.blob.size() + (ck.mtp_ok ? ck.hprev.size() * 2 : 0);
+    ncx_ckpt_restore(e, stage, ck);
+    h2d_bytes += ck.blob->n;
     return h2d_bytes;
 }
 
@@ -377,6 +461,9 @@ static int ncx_sample_gpu_ptr(Engine& e, const float* d_row_logits, std::vector<
                                   top_k, d_hist, d_cut);
         CK(cudaMemcpyAsync(h_cnt, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost, e.st));
         CK(cudaStreamSynchronize(e.st));
+#if defined(STRATA_USE_HIP)
+        if (e.ahead.live) e.ahead.check();
+#endif
         const int cnt = (int)*h_cnt;
         if (cnt > 0 && cnt <= MAX_CAND) {
             CK(cudaMemcpyAsync(h_cands, d_cands, (size_t)cnt * sizeof(ncx::LogitCand), cudaMemcpyDeviceToHost, e.st));
@@ -385,6 +472,9 @@ static int ncx_sample_gpu_ptr(Engine& e, const float* d_row_logits, std::vector<
         }
     }
     CK(cudaMemcpy(row.data(), d_row_logits, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
+#if defined(STRATA_USE_HIP)
+    if (e.ahead.live) e.ahead.check();
+#endif
     return ncx_sample(row, temp, top_p, min_p, top_k, rng);
 }
 
@@ -405,7 +495,7 @@ static std::string ncx_pct_decode(const std::string& s) {
 // Every engine call of a pool-mode prefill sends the off-card experts over PCIe once, whatever its size. The old loop called forward() on at most 4096 tokens and stopped at
 // every multiple of 4096 (where the checkpoints were taken): one full upload per 4096 tokens, and two for a short read across such a multiple.
 //   NCX_SERVE_SUPER      0 = the old loop, unchanged. 1 (default) = prefill_super() for a read of two chunks or more, one uncut forward() for a shorter one.
-//                        2 = prefill_super() for every read on a borrowed chunk (what bench does). Also when the experts take the kernels of ncx_r3_iq.cuh: forward() does not have them.
+//                        2 = prefill_super() for every read on a borrowed chunk (what bench does). Also for a single chunk of r3iq_min() tokens or more.
 //   NCX_SERVE_CKPT_STEP  tokens between the checkpoints inside a read of more than 4096 tokens, rounded up to whole chunks (its last two chunk ends always get one).
 //                        0 / unset = 4096, wider for a long read so that it leaves room in the list for the next turns. < 0 = none.
 struct NcxReadPlan {
@@ -466,6 +556,9 @@ static uint8_t* ncx_snap_stage(size_t bytes) {
 // Drafter cells for the T rows whose final hidden is in d_final_h, one piece of scratch_rows per mtp_prefill_chunk() call and a sync before each: mtp_kv_only() would loop over the
 // pieces by itself, but embed_rows() fills ONE pinned buffer and only queues its copy, so a later piece overwrites token rows the card has not read yet.
 static void ncx_mtp_rows(Engine& e, const int* ids, int o, int T, int n, bool& have_prev) {
+#if defined(STRATA_USE_HIP)
+    if (e.mtp.r3d.ready) { e.mtp_read_r3(ids, o, T, n, have_prev); return; }  // all of them at once: it waits for nothing
+#endif
     bf16* const h = e.d_final_h;
     const int below = std::max(0, (n - 1) - e.mtp.W_mtp) - 1 - o;  // rows in front of the drafter's window: only its position moves
     for (int r = 0; r < T;) {
@@ -485,9 +578,61 @@ static void ncx_mtp_rows(Engine& e, const int* ids, int o, int T, int n, bool& h
     }
 }
 
+// The tokens of an answer, written by a thread of their own. Between two windows the card waits for the host and gives up after 1.2 s (ncx_r3_draft.hpp): a client that stops
+// reading, and so blocks stdout, must not hold the host there.
+class NcxTokenOut {
+public:
+    NcxTokenOut() : writer([this] { run(); }) {}
+    ~NcxTokenOut() {
+        { std::lock_guard<std::mutex> g(m); over = true; }
+        more.notify_one();
+        writer.join();
+    }
+    void put(const std::vector<int>& toks, int n) {
+        {
+            std::lock_guard<std::mutex> g(m);
+            for (int i = 0; i < n; ++i) { text += "T "; text += std::to_string(toks[(size_t)i]); text += '\n'; }
+        }
+        more.notify_one();
+    }
+    void drain() {  // back when all of it is written: stdout belongs to the caller again
+        std::unique_lock<std::mutex> g(m);
+        done.wait(g, [&] { return text.empty() && !busy; });
+    }
+
+private:
+    void run() {
+        std::string out;
+        std::unique_lock<std::mutex> g(m);
+        for (;;) {
+            more.wait(g, [&] { return over || !text.empty(); });
+            if (text.empty()) return;
+            out.swap(text);
+            busy = true;
+            g.unlock();
+            std::fwrite(out.data(), 1, out.size(), stdout);
+            std::fflush(stdout);
+            out.clear();
+            g.lock();
+            busy = false;
+            if (text.empty()) done.notify_all();
+        }
+    }
+    std::mutex m;
+    std::condition_variable more, done;
+    std::string text;
+    bool busy = false, over = false;
+    std::thread writer;  // last: it uses all the others
+};
+
 static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, NcxVision* vis,
                          int conv_cache_mib = 0, int conv_cache_slots = 12, int conv_min_tokens = 1024) {
     tmax = ncx::clamp_prefill_tmax(tmax, e.Tmax);
+#if defined(_WIN32)
+    // A thread of this process feeds the card all along an answer. Behind programs that keep every core busy it lost its turn for milliseconds: 36 tokens per second instead of 250, and
+    // 120 from just above them. NCX_PRIORITY=0: the priority of any program.
+    if (const char* v = std::getenv("NCX_PRIORITY"); !e.arch.integrated && (!v || std::atoi(v) != 0)) (void)SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+#endif
     struct Q {
         std::mutex mu;
         std::condition_variable cv;
@@ -522,6 +667,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         std::fprintf(stderr, "[ncx] serve: host-RAM conversation cache ON (%d MiB, %d slots, min %d tokens)\n",
                      conv_cache_mib, conv_cache_slots, conv_min_tokens);
     }
+    NcxTokenOut tok_out;
     std::printf("INFO engine=ncx-serve-0 arch=nemochonk backend=cuda gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d "
                 "expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d conversation_cache_mib=%d conversation_cache_slots=%d\n",
                 VOCAB, tmax, e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots, (int)e.pack.experts.size(), e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots,
@@ -530,6 +676,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
     std::printf("READY %d stop hold\n", e.max_ctx);
     std::fflush(stdout);
 
+    NcxStage stage(e);
     std::vector<NcxCkpt> cks;
     std::vector<int> live;  // tokens whose KV occupies positions [0, live.size())
     std::vector<NcxImgSig> live_imgs;  // complete images represented in live KV
@@ -604,7 +751,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         }
         const double tp0 = now_s();
         std::unique_ptr<NcxParkedConv> p(new NcxParkedConv());
-        ncx_park_save(e, *p, live, cur_imgs, cks);
+        ncx_park_save(e, stage, *p, live, cur_imgs, cks);
         p->prompt_len = (live_prompt_len > 0 && (size_t)live_prompt_len <= len) ? live_prompt_len : (int)len;
         p->used = ++park_clock;
         const size_t pb = p->total_bytes();
@@ -634,7 +781,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         NcxCkpt c;
         c.toks.assign(live.begin(), live.begin() + e.pos);
         c.imgs = std::move(c_imgs);
-        ncx_ckpt_save(e, c, staged);
+        ncx_ckpt_save(e, stage, c, staged);
         c.used = ++clock;
         cks.push_back(std::move(c));
     };
@@ -725,7 +872,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (bad) { std::printf("ERR bad_token\n"); std::fflush(stdout); continue; }
         }
         if ((int)ids.size() >= e.max_ctx) { std::printf("ERR prompt_exceeds_ctx\n"); std::fflush(stdout); continue; }
-        std::mt19937_64 rng(has_seed ? seed : strata::nemochonk::nc_random_seed());
+        if (!has_seed) seed = strata::nemochonk::nc_random_seed();
+        std::mt19937_64 rng(seed);
         const uint64_t h0 = e.tier.hits, m0 = e.tier.misses;
 
         // ---- choose the checkpoint to resume from (Issue #10386: supports image prefix reuse + PR #10417 conv-cache) ----
@@ -824,13 +972,17 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         const double t0 = now_s();
         bool mtp_live = e.mtp.loaded && g_serve_spec && !has_new_img_tokens;  // the MTP cells are kept in step through this request
         bool have_prev = false;
+        // A checkpoint taken without the drafter (a picture was being read): the drafter starts again from there, with no cell behind it.
+        auto drafter_at = [&](const NcxCkpt& c) {
+            have_prev = c.mtp_ok;
+            if (mtp_live && !c.mtp_ok) e.mtp.reset_ring((int)c.toks.size());
+        };
         if (use_parked) {
             best_parked->used = ++park_clock;
             park_live(best_parked);
-            if (!best_parked_ckpt->mtp_ok) mtp_live = false;
-            have_prev = true;
             const double tr0 = now_s();
-            const size_t h2d_bytes = ncx_park_restore(e, *best_parked, *best_parked_ckpt);
+            const size_t h2d_bytes = ncx_park_restore(e, stage, *best_parked, *best_parked_ckpt);
+            drafter_at(*best_parked_ckpt);
             reused = (int)best_parked_ckpt->toks.size();
             live = best_parked_ckpt->toks;
             live_imgs = new_live_imgs;
@@ -853,9 +1005,9 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             std::printf("RESUME %d\n", reused);
         } else if (best) {
             if (conv_on && live.size() > best->toks.size() && (int)(live.size() - ncx_lcp(live, ids, live.size())) >= conv_min_tokens) park_live();
-            if (!best->mtp_ok) mtp_live = false;
-            have_prev = true;
-            ncx_ckpt_restore(e, *best);
+            const bool there = e.pos == (int)best->toks.size() && live == best->toks && best->imgs.size() == live_imgs.size() && ncx_imgs_match_live(best->imgs, live_imgs);
+            ncx_ckpt_restore(e, stage, *best, there);
+            drafter_at(*best);
             reused = (int)best->toks.size();
             const_cast<NcxCkpt*>(best)->used = ++clock;
             live.resize((size_t)reused);  // KV beyond the resume point is about to be overwritten
@@ -893,12 +1045,12 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         static const int srv_super = ncx::r3_env("NCX_SERVE_SUPER");
         static const int srv_ck_step = []() { const char* v = std::getenv("NCX_SERVE_CKPT_STEP"); return v ? std::atoi(v) : 0; }();
         const bool planned = srv_super > 0 && !has_new_img_tokens;  // a request with new pictures keeps the old loop
-        if (planned && e.pp_on) e.pp_end();  // still on after a reply that ended before its first decode step: that borrow was sized for another read
-        const int ppc = has_new_img_tokens ? tmax : e.pp_begin(pp_main_end - o, tmax);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode step)
+        if (e.pp_on) e.pp_end();  // still on after a reply that ended before its first decode step: that borrow was sized for another read, and the KV cannot grow under it
+        const int ppc = has_new_img_tokens && !e.lent_reads ? tmax : e.pp_begin(pp_main_end - o, tmax);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode step)
         if (planned) {
             const int C = e.pp_on ? e.pp_T : std::max(1, std::min(ppc, e.Tmax));
             const bool super_ok = e.pp_on && e.pp_lm_on && !e.prof;  // the conditions of prefill_prompt()
-            const NcxReadPlan plan = ncx_plan_read(o, pp_main_end, n, C, super_ok ? std::max(e.pp_T, e.pp_super_T) : 0, srv_super >= 2 || e.r3iq_on(),
+            const NcxReadPlan plan = ncx_plan_read(o, pp_main_end, n, C, super_ok ? std::max(e.pp_T, e.pp_super_T) : 0, srv_super >= 2 || (e.r3iq_on() && std::min(C, pp_main_end - o) >= e.r3iq_min()),
                                                    prefix_cache ? max_ckpts : 0, srv_ck_step);
             if (plan.passes.front().super)
                 std::fprintf(stderr, "[ncx] serve: read plan: %d tokens in %zu engine calls (chunk %d, first call %d), %zu checkpoints before the end\n",
@@ -983,6 +1135,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             std::fflush(stdout);
             continue;
         }
+        e.img_active = false;  // every picture of the request has been read
         add_ckpt();  // end of prompt
         if (max_new == 0) {
             if (e.pp_on) e.pp_end();
@@ -992,9 +1145,15 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             continue;
         }
         // ---- decode ----
-        if (!std::isfinite(temp) || temp < 0.f) temp = 0.f;
+        if (!std::isfinite(temp) || temp < 1e-6f) temp = 0.f;
+#if defined(STRATA_USE_HIP)
+        const bool on_card = temp > 0.f && e.can_draw();  // the card draws the tokens: a window goes on without the host, and the drafter draws with the same numbers (ncx_r3_chance.hpp)
+        e.draw = on_card ? ncx::draw_make(seed, temp, top_p, min_p, top_k) : ncx::Draw{};
+#else
+        const bool on_card = false;
+#endif
         auto pick = [&]() -> int {
-            if (temp <= 0.f) return e.argmax_row0();
+            if (temp <= 0.f || on_card) return e.argmax_row0();
             return ncx_sample_gpu(e, row, temp, top_p, min_p, top_k, rng);
         };
         int next = pick();
@@ -1053,12 +1212,12 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (y == 2) finish = "stop";
             else if (strata::core::slot_hold_reached(hold, gen_cnt, max_new)) finish = "hold";
             std::function<int(int)> row_sampler;
-            if (temp > 0.f) {
+            if (temp > 0.f && !on_card) {
                 row_sampler = [&](int r) -> int {
                     return ncx_sample_gpu_ptr(e, e.d_logits + (size_t)r * VOCAB, row, temp, top_p, min_p, top_k, rng);
                 };
             }
-            while (std::strcmp(finish, "length") == 0 && gen_cnt < max_new && e.pos + 2 < e.max_ctx) {
+            while (std::strcmp(finish, "length") == 0 && gen_cnt < max_new && e.pos + 1 < e.max_ctx) {
                 if (stop_req()) { finish = "stopped"; break; }
                 const int step_budget = (int)(strata::core::slot_cap(max_new, hold) - gen_cnt);
                 if (step_budget <= 0) {
@@ -1070,12 +1229,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 const int n = spec2_cycle(S, y, step_budget, emitted, stop, row_sampler);
                 live.push_back(y);  // y was fed
                 for (int i = 0; i + 1 < n; ++i) live.push_back(emitted[(size_t)i]);  // so were the accepted drafts; the last emitted token is not fed yet
+                tok_out.put(emitted, n);
                 for (int i = 0; i < n; ++i) {
-                    std::printf("T %d\n", emitted[(size_t)i]);
                     ++gen_cnt;
                     strata::core::slot_hold_emitted(hold, emitted[(size_t)i]);
                 }
-                std::fflush(stdout);
                 if (n <= 0) break;
                 y = emitted.back();
                 if (stop || y == 2) { finish = (y == 2) ? "stop" : "length"; break; }
@@ -1083,6 +1241,13 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             }
             e.cpu_experts_on = cpu_prev;
             if (e.mtp.anchor_ready) { --e.mtp.mpos; e.mtp.anchor_ready = false; }
+#if defined(STRATA_USE_HIP)
+            if (e.mtp.r3d.ready) {
+                e.mtp_settle_r3(false);
+                e.mtp.r3d.join(e.st);  // the states are saved next
+            }
+#endif
+            tok_out.drain();  // here the card waits for nothing any more
             if (std::getenv("NCX_SPEC_DEBUG")) std::fprintf(stderr, "[ncx] spec end: live %zu pos %d gen %d finish %s mpos %d\n", live.size(), e.pos, gen_cnt, finish, e.mtp.mpos);
             pred_drafted = S.st.drafted[0]; pred_accepted = S.st.accepted[0];
             look_drafted = S.st.drafted[1]; look_accepted = S.st.accepted[1];
@@ -1104,11 +1269,14 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (gen_cnt >= max_new || e.pos + 1 >= e.max_ctx) { finish = "length"; break; }
             e.forward(&next, 1);
             live.push_back(next);
-            e.logits(0, 1);
-            next = pick();
+            if (temp <= 0.f || on_card) {
+                next = e.pick_row0(0);
+            } else {
+                e.logits(0, 1);
+                next = pick();
+            }
         }
         const double tg_ms = (now_s() - tg0) * 1000.0;
-        add_ckpt();  // end of generation (covers the prompt and every token fed back)
         // DONE ... <expert_hits> <expert_lookups> <pred_drafted> <pred_accepted>  (the two last fields: tokens proposed from the request's
         // `predict=` ids and how many of them the target accepted; history-lookup drafts are counted on stderr)
         std::printf("DONE %d %d %.2f %.2f %s %llu %llu %d %llu %llu %llu %llu\n", gen_cnt, n, pp_ms, tg_ms, finish, mtp_accepted, mtp_drafted, reused,
@@ -1120,6 +1288,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             std::fprintf(stderr, "[ncx] spec: pred %llu/%llu accepted, lookup %llu/%llu accepted, %d tokens in %.0f ms\n", pred_accepted, pred_drafted, look_accepted, look_drafted,
                          gen_cnt, tg_ms);
         std::fflush(stdout);
+        add_ckpt();  // end of generation (covers the prompt and every token fed back). The client has its answer: nobody waits for this, nor for the copies into the blobs
+        stage.settle();
     }
     rd.detach();
     return 0;

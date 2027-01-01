@@ -546,15 +546,29 @@ __global__ void __launch_bounds__(96) k_mtp_proxy_pack_rows(
             norm2 = fmaf(v, v, norm2);
         }
     } else if (is_gguf_iq_code(lm.code)) {
-        const size_t sbb = (size_t)iq_sb_bytes(lm.code);
-        const uint8_t* sb = lm.raw + ((size_t)tok * 12 + (size_t)(g >> 3)) * sbb;
+        const int sbi = g >> 3;
         const int t0 = (g & 7) * 32;
-        #pragma unroll
-        for (int l = 0; l < 32; ++l) {
-            const float v = iq_sb_dec_dev(lm.code, sb, t0 + l);
-            w[l] = v;
-            amax = fmaxf(amax, fabsf(v));
-            norm2 = fmaf(v, v, norm2);
+#if defined(STRATA_USE_HIP)
+        if (lm.two_plane) {
+            #pragma unroll
+            for (int l = 0; l < 32; ++l) {
+                const float v = r3head::q4k_2p_dec_elem(lm.raw, tok, sbi, t0 + l);
+                w[l] = v;
+                amax = fmaxf(amax, fabsf(v));
+                norm2 = fmaf(v, v, norm2);
+            }
+        } else
+#endif
+        {
+            const size_t sbb = (size_t)iq_sb_bytes(lm.code);
+            const uint8_t* sb = lm.raw + ((size_t)tok * 12 + (size_t)sbi) * sbb;
+            #pragma unroll
+            for (int l = 0; l < 32; ++l) {
+                const float v = iq_sb_dec_dev(lm.code, sb, t0 + l);
+                w[l] = v;
+                amax = fmaxf(amax, fabsf(v));
+                norm2 = fmaf(v, v, norm2);
+            }
         }
     } else if (lm.bf) {
         const __nv_bfloat16* bp = lm.bf + (size_t)tok * 3072 + g * 32;
@@ -989,6 +1003,10 @@ __global__ void __launch_bounds__(512) k_mtp_proxy_rescore(
             for (int sbi = 0; sbi < 12; ++sbi) {
                 float xv[8];
                 load_x8(sx + sbi * 256, lane, xv);
+#if defined(STRATA_USE_HIP)
+                if (lm.two_plane) acc += r3head::q4k_2p_lane_dot_sb_f32(lm.raw, tok, sbi, xv, lane);
+                else
+#endif
                 acc += iq_lane_dot_sb_f32(lm.code, rowp + (size_t)sbi * sbb, xv, lane);
             }
         } else if (lm.bf) {
@@ -1067,3 +1085,189 @@ void launch_mtp_proxy_head(const __nv_bfloat16* x, bool fwht,
     k_mtp_proxy_rescore<<<1, 512, 0, st>>>(d_x_rot, lm, d_dvocab,
                                            d_tile_m, d_tile_z, d_cand_val, d_cand_row, n_tiles, d_out);
 }
+
+#if defined(STRATA_USE_HIP)
+// ---- the same head on AMD in two short launches, its result straight into mapped host memory (ncx_r3_io.hpp) ----
+// k_mtp_proxy_rescore scores its 64 candidates on the 16 waves of ONE block, four rows of 3072 weights one after the other: most of the time of a draft step on a RX 7900 XTX.
+// Here the choice of the candidates is one launch, and every candidate has a block of its own in the next one, whose last block also does the end of the work.
+__global__ void __launch_bounds__(512) k_mtp_head_pick(const float* __restrict__ cand_val, const int32_t* __restrict__ cand_row, int n_tiles, MtpHeadPick* __restrict__ pick) {
+    const int tid = threadIdx.x;  // 0..511
+    const int warp = tid >> 5;    // 0..15
+    const int lane = tid & 31;    // 0..31
+    // Stage A: Each of the 16 warps finds its local top-8 out of n_tiles * 4 strided tile candidates -> 128 candidates
+    const int total_cands = n_tiles * 4;
+    __shared__ float s_cval[128];
+    __shared__ int32_t s_crow[128];
+
+    // Each lane holds up to 10 strided candidates from the warp's stripe (1040*4 / 512 = 8.125 -> <= 9 per lane)
+    float lv[10];
+    int32_t lr[10];
+    int nloc = 0;
+    for (int idx = tid; idx < total_cands && nloc < 10; idx += 512) {
+        lv[nloc] = cand_val[idx];
+        lr[nloc] = cand_row[idx];
+        ++nloc;
+    }
+    for (int k = 0; k < 8; ++k) {
+        float bv = -3.4e38f;
+        int32_t br = -1;
+        int bi = -1;
+        for (int j = 0; j < nloc; ++j) {
+            if (lr[j] >= 0 && (lv[j] > bv || (lv[j] == bv && (br < 0 || lr[j] < br)))) {
+                bv = lv[j];
+                br = lr[j];
+                bi = j;
+            }
+        }
+        float wv = bv;
+        int32_t wr = br;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, wv, off);
+            const int32_t orow = __shfl_xor_sync(0xffffffffu, wr, off);
+            if (ov > wv || (ov == wv && orow >= 0 && (wr < 0 || orow < wr))) {
+                wv = ov;
+                wr = orow;
+            }
+        }
+        if (lane == 0) {
+            s_cval[warp * 8 + k] = wv;
+            s_crow[warp * 8 + k] = wr;
+        }
+        if (bi >= 0 && lr[bi] == wr) {
+            lv[bi] = -3.4e38f;
+            lr[bi] = -1;
+        }
+    }
+    __syncthreads();
+
+    // Stage B: 128-element descending bitonic sort -> top 64 candidates in s_cval[0..63], s_crow[0..63]
+    for (int sz = 2; sz <= 128; sz <<= 1) {
+        for (int stride = sz >> 1; stride > 0; stride >>= 1) {
+            if (tid < 128) {
+                const int ixj = tid ^ stride;
+                if (ixj > tid) {
+                    const bool desc = (tid & sz) == 0;  // sort overall descending
+                    const float va = s_cval[tid], vb = s_cval[ixj];
+                    const int32_t ra = s_crow[tid], rb = s_crow[ixj];
+                    const bool a_better = (va > vb) || (va == vb && ra >= 0 && (rb < 0 || ra < rb));
+                    if (desc ? (!a_better) : a_better) {
+                        s_cval[tid] = vb; s_crow[tid] = rb;
+                        s_cval[ixj] = va; s_crow[ixj] = ra;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid < 64) {
+        pick->val[tid] = s_cval[tid];
+        pick->row[tid] = s_crow[tid];
+    }
+    if (tid == 0) {
+        int nc = 0;
+        for (int c = 0; c < 64; ++c) {
+            if (s_crow[c] >= 0 && s_cval[c] > -3.0e38f) ++nc;
+            else break;
+        }
+        pick->n = nc;
+    }
+}
+
+__global__ void __launch_bounds__(128) k_mtp_head_exact(
+    const float* __restrict__ x_rot,
+    MtpLmHeadView lm,
+    const int32_t* __restrict__ d_dvocab,
+    const float* __restrict__ tile_m,
+    const float* __restrict__ tile_z,
+    int n_tiles,
+    MtpHeadPick* pick,
+    MtpDraftBox* box,
+    uint32_t tag) {
+    const int c = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    __shared__ float s_part[4];
+    __shared__ int s_last;
+    if (c < pick->n) {  // four waves, three super-blocks of 256 weights each
+        const int tok = d_dvocab[pick->row[c]];
+        const size_t sbb = (size_t)iq_sb_bytes(lm.code);
+        const uint8_t* rowp = lm.raw + (size_t)tok * 12 * sbb;
+        float acc = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 3; ++k) {
+            const int sbi = warp * 3 + k;
+            float xv[8];
+            load_x8(x_rot + sbi * 256, lane, xv);
+#if defined(STRATA_USE_HIP)
+            if (lm.two_plane) acc += r3head::q4k_2p_lane_dot_sb_f32(lm.raw, tok, sbi, xv, lane);
+            else
+#endif
+            acc += iq_lane_dot_sb_f32(lm.code, rowp + (size_t)sbi * sbb, xv, lane);
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
+        if (lane == 0) s_part[warp] = acc;
+        __syncthreads();
+        if (tid == 0) pick->exact[c] = s_part[0] + s_part[1] + s_part[2] + s_part[3];
+    }
+    if (tid == 0) {
+        __threadfence();
+        s_last = atomicAdd(&pick->arrived, 1u) == gridDim.x - 1 ? 1 : 0;
+        __threadfence();
+    }
+    __syncthreads();
+    if (!s_last) return;
+
+    // the last block: every score is there
+    __shared__ float s_exact[64], s_cval[64];
+    __shared__ float s_best_exact;
+    const int n_cand = *const_cast<const volatile int32_t*>(&pick->n);
+    if (tid < 64) {
+        s_exact[tid] = *const_cast<const volatile float*>(&pick->exact[tid]);
+        s_cval[tid] = *const_cast<const volatile float*>(&pick->val[tid]);
+    }
+    __syncthreads();
+    int bc = 0;
+    if (tid == 0) {
+        float bx = -3.4e38f;
+        for (int k = 0; k < n_cand; ++k) if (s_exact[k] > bx) { bx = s_exact[k]; bc = k; }
+        s_best_exact = bx;
+    }
+    __syncthreads();
+    // top-1 probability: the exponentials of the proxy, those of the candidates replaced by the exact ones
+    const float best_ex = s_best_exact;
+    float z = 0.0f;
+    for (int t = tid; t < n_tiles; t += 128) {
+        const float zt = tile_z[t];
+        if (zt > 0.0f) z += zt * __expf(tile_m[t] - best_ex);
+    }
+    if (tid < n_cand) z += __expf(s_exact[tid] - best_ex) - __expf(s_cval[tid] - best_ex);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) z += __shfl_xor_sync(0xffffffffu, z, off);
+    if (lane == 0) s_part[warp] = z;
+    __syncthreads();
+    if (tid != 0) return;
+    pick->arrived = 0u;
+    const float z_tot = s_part[0] + s_part[1] + s_part[2] + s_part[3];
+    const int32_t row = n_cand > 0 ? pick->row[bc] : 0;
+    typedef unsigned u32x4 __attribute__((ext_vector_type(4)));
+    *reinterpret_cast<volatile u32x4*>(box) =
+        u32x4{(uint32_t)(n_cand > 0 ? d_dvocab[row] : 0), (uint32_t)__float_as_int(1.0f / fmaxf(1.0f, z_tot)), tag, (uint32_t)row};
+    __threadfence_system();
+}
+
+bool mtp_head_host_ok(const MtpLmHeadView& lm) { return is_gguf_iq_code(lm.code) && lm.raw != nullptr; }
+void launch_mtp_proxy_head_host(const __nv_bfloat16* x, bool fwht, const MtpLmHeadView& lm,
+                                const int32_t* d_dvocab, const uint4* proxy_codes, const __half2* proxy_scales,
+                                int n_tiles, float* d_x_rot, MtpActBlk32* d_act_blk,
+                                float* d_tile_m, float* d_tile_z, float* d_cand_val, int32_t* d_cand_row,
+                                MtpHeadPick* pick, MtpDraftBox* box, uint32_t tag, cudaStream_t st) {
+    k_mtp_proxy_quant_x<<<24, 32, 0, st>>>(x, fwht ? 1 : 0, d_x_rot, d_act_blk);
+    if (g_probe) g_probe("d_quant");
+    k_mtp_proxy_score<<<n_tiles, 128, 0, st>>>(d_act_blk, d_dvocab, proxy_codes, proxy_scales, d_tile_m, d_tile_z, d_cand_val, d_cand_row);
+    if (g_probe) g_probe("d_score");
+    k_mtp_head_pick<<<1, 512, 0, st>>>(d_cand_val, d_cand_row, n_tiles, pick);
+    if (g_probe) g_probe("d_pick");
+    k_mtp_head_exact<<<64, 128, 0, st>>>(d_x_rot, lm, d_dvocab, d_tile_m, d_tile_z, n_tiles, pick, box, tag);
+}
+#endif

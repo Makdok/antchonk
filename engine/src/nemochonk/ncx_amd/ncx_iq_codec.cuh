@@ -42,6 +42,13 @@ enum : int {
     DC_R4_IQ1_16    = 46,  // 256 elems, 144 B lossless R4 repack (IQ1_M, 16x16)
 };
 
+// NCX_FEW: a quicker build that leaves out the formats the published files do not use
+#if defined(NCX_FEW)
+#define NCX_RARE(...)
+#else
+#define NCX_RARE(...) __VA_ARGS__
+#endif
+
 #if defined(__CUDACC__) || defined(STRATA_USE_HIP)
 #define NCX_HD_INLINE __host__ __device__ __forceinline__
 #else

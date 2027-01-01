@@ -20,7 +20,9 @@ struct SlabCopy {
     int stage;             // its slot in the staging ring, -1 for the pinned tier
 };
 
-// ncx_r3_copy.cuh. false = nothing launched
+constexpr int SLAB_COPIES = 10;  // of one launch: the experts of a token
+
+// ncx_r3_copy.cuh. false = nothing launched. Either side can be pinned memory.
 bool launch_slab_copies(const SlabCopy* c, int n, cudaStream_t st);
 
 struct R3Copy {

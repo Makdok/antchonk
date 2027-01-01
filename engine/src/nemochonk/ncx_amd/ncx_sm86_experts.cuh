@@ -30,6 +30,27 @@
 #endif
 namespace sm86q {
 
+// AMD: the experts are read past the cache of the card (Infinity Cache). They are too many to stay there, and they would push out what does (the drafter's own matrices, ncx_r3_draft.hpp).
+#if defined(STRATA_USE_HIP)
+template <class V>
+__device__ __forceinline__ V ld_past(const V* p) { return __builtin_nontemporal_load(p); }
+#else
+template <class V>
+__device__ __forceinline__ V ld_past(const V* p) { return *p; }
+#endif
+__device__ __forceinline__ void sb_read1(int code, const uint8_t* base, int rows, int K, int row, int sbi, int lane, SbRaw& r) {  // sb_load1, past the cache
+#if defined(STRATA_USE_HIP)
+    if (code == DC_E8P) {
+        const uint8_t* sb = base + ((size_t)row * (K >> 8) + (size_t)sbi) * (size_t)sb_bytes(code);
+        r.eff = (float)__builtin_bit_cast(_Float16, ld_past(reinterpret_cast<const uint16_t*>(sb))) * ((float)ld_past(sb + 2 + (lane >> 3)) * (1.0f / 255.0f));
+        r.a = ld_past(reinterpret_cast<const uint16_t*>(sb + 6 + 2 * lane));
+        r.b = 0u;
+        return;
+    }
+#endif
+    sb_load1(code, base, rows, K, row, sbi, lane, r);
+}
+
 // 4 E2M1 nibbles (low 16 bits of x) -> 4 packed int8 holding 2 * value. Per byte: p = prmt of the positive magnitudes {0,1,2,3,4,6,8,12}
 // (PRMT sign-replicate mode, selector bit 3, yields 0 for negative nibbles); n = the same table in offset form (0x80 - v) selected for
 // negative nibbles only (the selector is flipped by xor 0x8888); y = p | n; bit 7 of the negative bytes comes from bit 6 of y.
@@ -156,8 +177,8 @@ __device__ __forceinline__ void w1_group(const ExpDesc& d, int r0, int lane, con
         for (int j = 0; j < 4; ++j)
             #pragma unroll
             for (int it = 0; it < 3; ++it) {
-                wv[j][it] = *reinterpret_cast<const uint32_t*>(wb + (size_t)(r0 + j) * (COLS >> 1) + it * 128 + lane * 4);
-                ev[j][it] = sb[(size_t)(r0 + j) * (COLS >> 5) + it * 8 + (lane >> 2)];
+                wv[j][it] = ld_past(reinterpret_cast<const uint32_t*>(wb + (size_t)(r0 + j) * (COLS >> 1) + it * 128 + lane * 4));
+                ev[j][it] = ld_past(sb + (size_t)(r0 + j) * (COLS >> 5) + it * 8 + (lane >> 2));
             }
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -171,7 +192,7 @@ __device__ __forceinline__ void w1_group(const ExpDesc& d, int r0, int lane, con
         #pragma unroll
         for (int j = 0; j < 4; ++j)
             #pragma unroll
-            for (int sbi = 0; sbi < COLS / 256; ++sbi) sb_load1(C, d.base, ROWS, COLS, r0 + j, sbi, lane, rr[j][sbi]);
+            for (int sbi = 0; sbi < COLS / 256; ++sbi) sb_read1(C, d.base, ROWS, COLS, r0 + j, sbi, lane, rr[j][sbi]);
         #pragma unroll
         for (int j = 0; j < 4; ++j)
             #pragma unroll
@@ -196,8 +217,8 @@ __device__ __forceinline__ void w1_mx_load(const ExpDesc& d, int r0, int lane, u
     for (int j = 0; j < 4; ++j)
         #pragma unroll
         for (int it = 0; it < 3; ++it) {
-            wv[j][it] = *reinterpret_cast<const uint32_t*>(wb + (size_t)(r0 + j) * (COLS >> 1) + it * 128 + lane * 4);
-            ev[j][it] = sb[(size_t)(r0 + j) * (COLS >> 5) + it * 8 + (lane >> 2)];
+            wv[j][it] = ld_past(reinterpret_cast<const uint32_t*>(wb + (size_t)(r0 + j) * (COLS >> 1) + it * 128 + lane * 4));
+            ev[j][it] = ld_past(sb + (size_t)(r0 + j) * (COLS >> 5) + it * 8 + (lane >> 2));
         }
 }
 
@@ -317,8 +338,8 @@ __device__ __forceinline__ void w2_rows(const ExpDesc& d, int r0, int lane, cons
                 #pragma unroll
                 for (int u = 0; u < 8; ++u) {
                     const int it = i0 + u;
-                    wv[j][u] = *reinterpret_cast<const uint32_t*>(base + (size_t)(r0 + j) * (COLS >> 1) + it * 128 + lane * 4);
-                    ev[j][u] = sb[(size_t)(r0 + j) * (COLS >> 5) + it * 8 + (lane >> 2)];
+                    wv[j][u] = ld_past(reinterpret_cast<const uint32_t*>(base + (size_t)(r0 + j) * (COLS >> 1) + it * 128 + lane * 4));
+                    ev[j][u] = ld_past(sb + (size_t)(r0 + j) * (COLS >> 5) + it * 8 + (lane >> 2));
                 }
             #pragma unroll
             for (int u = 0; u < 8; ++u) {
@@ -338,7 +359,7 @@ __device__ __forceinline__ void w2_rows(const ExpDesc& d, int r0, int lane, cons
             #pragma unroll
             for (int j = 0; j < RW; ++j)
                 #pragma unroll
-                for (int u = 0; u < 4; ++u) sb_load1(C, base, ROWS, COLS, r0 + j, s0 + u, lane, rr[j][u]);
+                for (int u = 0; u < 4; ++u) sb_read1(C, base, ROWS, COLS, r0 + j, s0 + u, lane, rr[j][u]);
             #pragma unroll
             for (int j = 0; j < RW; ++j)
                 #pragma unroll
@@ -367,8 +388,8 @@ __device__ __forceinline__ void w2_mx_load(const ExpDesc& d, int r0, int lane, i
         #pragma unroll
         for (int u = 0; u < 8; ++u) {
             const int it = i0 + u;
-            wv[j][u] = *reinterpret_cast<const uint32_t*>(base + (size_t)(r0 + j) * (COLS >> 1) + it * 128 + lane * 4);
-            ev[j][u] = sb[(size_t)(r0 + j) * (COLS >> 5) + it * 8 + (lane >> 2)];
+            wv[j][u] = ld_past(reinterpret_cast<const uint32_t*>(base + (size_t)(r0 + j) * (COLS >> 1) + it * 128 + lane * 4));
+            ev[j][u] = ld_past(sb + (size_t)(r0 + j) * (COLS >> 5) + it * 8 + (lane >> 2));
         }
 }
 template <int RW, bool X16>

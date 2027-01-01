@@ -18,6 +18,13 @@ typedef __bf16 bf16x16 __attribute__((ext_vector_type(16)));
 typedef float f32x8 __attribute__((ext_vector_type(8)));
 typedef unsigned u32x4 __attribute__((ext_vector_type(4)));               // LDS: the address is a multiple of 16, one ds_load_b128
 typedef unsigned u32x4g __attribute__((ext_vector_type(4), aligned(4)));  // global memory: a multiple of 4 is enough, one global_load_b128
+// Behind a pointer read in memory the compiler no longer knows that the address is in the memory of the card, and falls back on the slower flat loads: say it
+#if defined(__HIP_DEVICE_COMPILE__)
+#define NCX_CARD_MEM __attribute__((address_space(1)))
+#else
+#define NCX_CARD_MEM
+#endif
+typedef const NCX_CARD_MEM uint8_t* CardBytes;
 struct Frag { u32x4 lo, hi; };  // 16 BF16 along k. A struct of two vectors: arrays of bf16x16 cost 88 extra instructions per 18 WMMA
 
 __device__ __forceinline__ Frag frag_lds(const void* p) { return {reinterpret_cast<const u32x4*>(p)[0], reinterpret_cast<const u32x4*>(p)[1]}; }
