@@ -80,7 +80,19 @@ With 32 GB of RAM, the model takes almost all of it: close the browser and the g
 
 ## AMD
 
-On an RX 7900 XTX with `IQ3_S`, [toreanjoel](https://github.com/Makdok/antchonk/pull/2) measured 3,673 tok/s to read 32,000 tokens, against 1,625 with the kernels of Strata in the same program, and 147 to 158 tok/s to write short answers. The code that makes it write that fast is theirs. [All the figures, and how to build it](../amd/README.md)
+<img src="../amd/media/race.webp" width="560" alt="Three recordings side by side, on the same PC: rewriting a file of 184 lines with one class renamed takes 3.9 seconds with antchonk, 9.6 seconds with Strata 0.2.49 and 22.8 seconds with llama.cpp. Real time until Strata ends, faster after that.">
+
+| Same PC, same model file (`IQ3_S`), same requests | llama.cpp `b13893` | Strata 0.2.49 | this fork |
+|---|---:|---:|---:|
+| Rewrite a file of 184 lines, start to finish | 23 s | 9.6 to 11.4 s | **3.9 to 4.1 s** |
+| Writing speed, best case: that rewrite | 77 to 82 tok/s | 164 to 200 tok/s | **489 to 503 tok/s** |
+| Writing speed, new text and code | 26 to 30 tok/s | 72 to 79 tok/s | **265 to 289 tok/s** |
+| First word after 12,000 tokens | 8.1 s | 4.4 s | **2.0 s** |
+| First word after 32,000 tokens | 27 s | 12 s | **5.4 s** |
+
+RX 7900 XTX 24 GB, 6-core desktop processor, 64 GB of DDR4, Windows 11, night of 1 to 2 January 2027, each program through its own server with the best settings I found. The more a text looks like what the model has just read, the more words it guesses ahead: a file to rewrite is the best case, a story the worst. [All the figures, what changed, how to build and start it](../amd/README.md)
+
+It has to be built, two commands under Windows or Linux. **You have this card and Linux?** It builds there, passes its self-test and writes the same text as under Windows, which I checked through WSL. Its speed on a real Linux PC is not known yet. [One command](../amd/README.md#2-check-the-card) measures it, and your report would be the first.
 
 On an RX 5600 XT 6 GB (`gfx1010`, Linux) with Contour C2-Lite (28 GB, `--ctx 262144 --kv q8_0 --spec 1 --dmtp5 gguf`), the opt-in `-DNCX_HIP_C2=ON` build reaches 286–329 tok/s reading 4K–18K prompts and 50–55 tok/s writing through the server (47.4 tok/s raw decode without the drafter, 2.5× faster prefill than the generic HIP fallback). [Details and how to build it](../navi10/README.md)
 

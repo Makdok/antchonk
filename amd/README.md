@@ -2,6 +2,29 @@
 
 How to build, start, stop and measure it, under Windows or Linux. The card holds about half of the model, the RAM the rest.
 
+| Writing, tokens per second | llama.cpp `b13893` | Strata 0.2.49 | antchonk 0.3.1 | this version |
+|---|---:|---:|---:|---:|
+| a file of 184 lines, rewritten with one name changed | 77 to 82 | 164 to 200 | 197 to 210 | **489 to 503** |
+| a change in a file | 24 | 87 to 95 | 122 to 123 | **307 to 325** |
+| a web page | 26 to 33 | 66 to 80 | 102 to 111 | **272 to 288** |
+| a puzzle | 29 to 33 | 74 to 82 | 105 to 112 | **274 to 300** |
+| a story | 27 to 32 | 66 to 70 | 92 to 95 | **226 to 257** |
+| these last four together | 26 to 30 | 72 to 79 | 104 to 109 | **265 to 289** |
+
+| Seconds before the first word | llama.cpp `b13893` | Strata 0.2.49 | antchonk 0.3.1 | this version |
+|---|---:|---:|---:|---:|
+| 600 tokens | 1.0 | 0.59 | 0.65 | **0.34** |
+| 3,000 tokens | 2.2 | 1.4 | 1.3 | **0.62** |
+| 12,000 tokens | 8.1 | 4.4 | 3.2 | **2.0** |
+| 32,000 tokens | 27 | 12 | 8.5 | **5.4** |
+
+RX 7900 XTX 24 GB, 6-core desktop processor, 64 GB of DDR4, PCIe 4.0 x16, Windows 11, night of 1 to 2 January 2027. Same PC, same model file (`IQ3_S`), same requests, one program at a time, through its own server, with the best settings I found for it. Two figures: temperature 0 and temperature 1, not always in that order. Each one is the median of three takes, or one take of 600 tokens for each new text. The rewritten file came out exact every time.
+
+- **The more a text looks like what the model has just read, the more words it guesses ahead.** A file to rewrite is the best case. A new text gives about half of that.
+- The engine alone reads 32,768 tokens at 6,450 tokens per second, and 500,000 tokens in 97 seconds (233 with version 0.3.1).
+- Strata's speed moved from one take to the next: 160 to 200 tokens per second for the rewritten file at temperature 0. I ran it on three occasions, and every row keeps its best value, not its median. It ran with `NCX_SERVE_SUPER=1`, which makes it read faster.
+- llama.cpp ran on ROCm, and each row shows the best of three settings: its automatic placement with batches of 4,096, alone (reading) or with its n-gram drafts, `--spec-type ngram-simple` (the rewritten file), and its cache of experts, `--moe-cache-fit`, with n-gram drafts (new texts). I tried thirteen, on ROCm and on Vulkan. Its MTP drafts made it slower here.
+
 ## You need
 
 - **An RX 7900 XTX 24 GB.** The kernels are written for RDNA3 (`gfx11`) and sized for a card of 22 GB or more.
@@ -50,6 +73,21 @@ amd/test.sh
 It must end with `ALL GOOD`. If it says `ERROR`, stop there: the report names the kernel, and that alone is worth [sending back](../../../issues/new/choose).
 
 With the model, `amd/test.sh /path/to/model.gguf` also measures the speeds and compares the texts, about 10 minutes more, and ends with a short report to paste. Stop the server first: the test needs the whole card. Under Windows, run it from Git Bash.
+
+What it said on the card of this page:
+
+```text
+kernels: VERDICT: ALL GOOD. 65 cases passed.
+
+tokens per second           read 4096   read 32768  one by one*
+new kernels, 1                 5827.9       6479.7       163.45
+Strata's kernels               1940.8       1930.5        59.53
+new kernels, 2                 5883.4       6470.6       163.01
+* written one token at a time, without the drafter
+with the drafter, temperature 0: short prompt 291.8 (same text: YES), long prompt 276.5 (same text: YES)
+with the drafter, temperature 1: short prompt 235.2 (same text: YES), long prompt 277.3 (same text: YES)
+text:    64 of the first 64 tokens in a row are the same with both
+```
 
 ## 3. Use it
 
@@ -152,7 +190,7 @@ HumanEval with both parts: 157 and 160 of 164. That test was not run again with 
 ## Limits
 
 - **One card, one PC.** All of this was measured on one RX 7900 XTX. An RX 7900 XT 20 GB gets the kernels, not the settings chosen by themselves. Other Radeons: use [Strata](https://github.com/Niko1221/Strata).
-- **Under Linux, checked but not timed.** With ROCm 7.2.4 on the same card, through WSL (Linux inside Windows): the 65 cases are good, the model writes the same text with and without the drafter, and the server starts, answers and stops. WSL makes all of it slow, about 35 tokens per second: there, use the Windows build. This version has not run on a real Linux PC yet, and [your report](../../../issues/new/choose) would be the first.
+- **Under Linux, checked but not timed.** With ROCm 7.2.4 on the same card, through WSL (Linux inside Windows): the 65 cases are good, the model writes word for word what it writes under Windows, with and without the drafter, even after 32,800 tokens of reading, and the server starts, answers and stops. WSL makes all of it slow, about 35 tokens per second: there, use the Windows build. This version has not run on a real Linux PC yet, and [your report](../../../issues/new/choose) would be the first.
 - **One request at a time.** Pictures were not tried with this engine.
 - **A busy processor slows the writing**: with all its threads taken by another program, 120 tokens per second instead of 250.
 - **Too little room for the experts** (a `--vram-gib` far below 22): the engine can stop with `expert pool deadlock`. Version 0.3.1 corrected it for NVIDIA cards only.

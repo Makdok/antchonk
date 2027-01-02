@@ -22,7 +22,7 @@ echo "[1] kernels, no model"
 code=0; "$EXE" hiptest --exact --json "$O/kernels.json" 2> "$O/kernels.err" | tee "$O/kernels.txt" || code=$?
 verdict=$(grep '^VERDICT' "$O/kernels.txt" || true)
 say "card:    $(sed -n 's/^Card: //p' "$O/kernels.txt")"
-say "system:  $(uname -sr), ROCm $(cat "$S/.info/version" 2>/dev/null || basename "$S"), $(sed -n 's/^model name.*: //p' /proc/cpuinfo | head -1), $(awk '/MemTotal/ {printf "%.0f GiB of RAM", $2 / 1048576}' /proc/meminfo)"
+say "system:  $(uname -sr), ROCm $(cat "$S/.info/version" 2>/dev/null || basename "$S"), $(sed -n 's/^model name.*: \(.*[^ ]\) *$/\1/p' /proc/cpuinfo | head -1), $(awk '/MemTotal/ {printf "%.0f GiB of RAM", $2 / 1048576}' /proc/meminfo)"
 say "program: $(sha256sum "$EXE" | cut -c1-12), commit $(git -C "$H" rev-parse --short HEAD 2>/dev/null || echo '?')"
 say "kernels: ${verdict:-stopped before the end, see kernels.txt and kernels.err}"
 [ $code = 0 ] || { say "speed:   not measured"; exit $code; }
