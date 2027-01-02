@@ -1,4 +1,4 @@
-**This version is for one card, the RX 7900 XTX 24 GB, under Windows 11.** NVIDIA card? Take [0.3.1](https://github.com/Makdok/antchonk/releases/tag/v0.3.1). Linux? [Build it](https://github.com/Makdok/antchonk/blob/main/amd/README.md#1-get-the-engine), one command.
+**This version is for one card, the RX 7900 XTX 24 GB, under Windows 11.** NVIDIA card? Take the [latest release](https://github.com/Makdok/antchonk/releases/latest). Linux? [Build it](https://github.com/Makdok/antchonk/blob/main/amd/README.md#1-get-the-engine), one command.
 
 Mistral 5 Nano 95B-A7B (`IQ3_S`, 40 GB) on one Radeon, through the server:
 

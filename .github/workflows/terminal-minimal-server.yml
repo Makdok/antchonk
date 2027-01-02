@@ -1,28 +1,7 @@
 name: Minimal serving runtime
 
+# antchonk: by hand only (Actions, Run workflow). This is a check of Strata's own pages, programs and tests, which this fork does not maintain.
 on:
-  push:
-    paths:
-      - .github/workflows/terminal-minimal-server.yml
-      - terminal/requirements.txt
-      - terminal/strata.py
-      - terminal/strata_cli/**
-      - terminal/strata_control/**
-      - terminal/serve/**
-      - terminal/tests/terminal/test_runtime.py
-      - terminal/tools/minimal_server_smoke.py
-      - terminal/tools/strata_tokenizer.py
-  pull_request:
-    paths:
-      - .github/workflows/terminal-minimal-server.yml
-      - terminal/requirements.txt
-      - terminal/strata.py
-      - terminal/strata_cli/**
-      - terminal/strata_control/**
-      - terminal/serve/**
-      - terminal/tests/terminal/test_runtime.py
-      - terminal/tools/minimal_server_smoke.py
-      - terminal/tools/strata_tokenizer.py
   workflow_dispatch:
 
 permissions:

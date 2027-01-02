@@ -1,0 +1,90 @@
+name: RTX release
+
+# The Windows zip for NVIDIA cards, when only the scripts change: GitHub packs the public files of the tag with the engine of an earlier version, unchanged.
+#   gh attestation verify <the zip> --repo Makdok/antchonk
+# As in amd-release.yml, the zip is tried on a real card before it is published:
+#   tag v0.3.2-rc1   packs the zip and puts it in a pre-release
+#   tag v0.3.2       on the same commit: publishes that very zip, and removes the pre-releases
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+', 'v[0-9]+.[0-9]+.[0-9]+-rc[0-9]+']
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  TAG: ${{ github.ref_name }}
+  ENGINE_TAG: v0.3.1
+  ENGINE_ZIP: antchonk-0.3.1-win64-rtx30-40-50.zip
+  ENGINE_SHA256: 4e0354e5bbe26c5e5e0e962ea0b03303fddb5b655750b09321a1e62927275e5e
+
+jobs:
+  pack:
+    name: Pack the zip
+    if: contains(github.ref_name, '-rc')
+    runs-on: windows-2022
+    timeout-minutes: 20
+    permissions:
+      contents: write          # the pre-release
+      id-token: write          # the attestation
+      attestations: write
+    steps:
+      - name: The files as they are in the repository
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The code of the engine has not changed since that version
+        run: |
+          git fetch -q --depth 1 origin tag "$ENGINE_TAG"
+          git diff --stat --exit-code "$ENGINE_TAG" HEAD -- engine rtx/build.ps1 ':!engine/src/nemochonk/ncx_amd' ':!engine/src/nemochonk/hip' ||
+            { echo "::error::this zip needs a new engine"; exit 1; }
+      - name: Pack
+        run: |
+          gh release download "$ENGINE_TAG" --pattern "$ENGINE_ZIP"
+          echo "$ENGINE_SHA256 *$ENGINE_ZIP" | sha256sum -c
+          v=${TAG#v}
+          powershell -NoProfile -ExecutionPolicy Bypass -File rtx/package.ps1 -Version "${v%-rc*}" -EngineFrom "$ENGINE_ZIP" 2>&1 | tee pack.log || { echo "::error::$(tail -1 pack.log)"; exit 1; }
+          echo "::notice::$(tail -1 pack.log)"
+      - name: Sign where it comes from
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: rtx/dist/*.zip
+      - name: Pre-release
+        run: |
+          gh release create "$TAG" rtx/dist/*.zip rtx/dist/*.zip.sha256 --verify-tag --prerelease --latest=false --title "$TAG, on trial" \
+            --notes "Packed by GitHub, and being tried on a real card. Wait for the release."
+
+  publish:
+    name: Publish the zip that was tried
+    if: ${{ !contains(github.ref_name, '-rc') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      attestations: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          rcs=$(gh release list --limit 50 --exclude-drafts --json tagName,isPrerelease,publishedAt \
+            --jq 'map(select(.isPrerelease and (.tagName | startswith(env.TAG + "-rc")))) | sort_by(.publishedAt) | reverse | .[].tagName')
+          rc=$(head -1 <<< "$rcs")          # the newest
+          [ -n "$rc" ] || { echo "::error::no pre-release $TAG-rc..."; exit 1; }
+          gh release download "$rc" --dir dist --pattern '*.zip' --pattern '*.zip.sha256'
+          (cd dist && sha256sum -c ./*.sha256)
+          # packed by this recipe, on a machine of GitHub, from this commit
+          gh attestation verify dist/*.zip --repo "$GH_REPO" --signer-workflow "$GH_REPO/.github/workflows/rtx-release.yml" --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
+          gh release create "$TAG" dist/*.zip dist/*.zip.sha256 --verify-tag --latest --title "antchonk ${TAG#v}" --notes-file rtx/RELEASE.md
+          echo "::notice::SHA-256 $(cat dist/*.sha256)"
+          for t in $rcs; do gh release delete "$t" --yes --cleanup-tag; done
+          # those who come by an old link
+          old=$(gh release view "$ENGINE_TAG" --json body --jq .body)
+          gh release edit "$ENGINE_TAG" --notes "**There is a [newer version](https://github.com/$GH_REPO/releases/latest).**"$'\n\n'"$old"

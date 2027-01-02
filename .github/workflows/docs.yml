@@ -5,42 +5,9 @@ name: Docs
 # settings page matches the register.  Python standard library only; nothing is built, downloaded or run on a GPU.
 # Archived pages (docs/history/, release notes, docs/bench-results) are not checked; their baseline is history/LINK-BASELINE.md.
 
+# antchonk: by hand only (Actions, Run workflow). This is a check of Strata's own pages, programs and tests, which this fork does not maintain.
 on:
-  push:
-    branches: [main]
-    paths:
-      - .github/workflows/docs.yml
-      - '**/*.md'
-      - docs/data/release.json
-      - docs/data/capabilities.json
-      - terminal/data/settings-register.json
-      - tools/check
-      - tools/check_links.py
-      - tools/doc_pages.py
-      - tools/release_manifest.py
-      - tools/capability_table.py
-      - tools/settings_register.py
-      - terminal/strata_cli/__init__.py
-      - engine/CMakeLists.txt
-      - app/host/package.json
-      - app/desktop/package.json
-  pull_request:
-    paths:
-      - .github/workflows/docs.yml
-      - '**/*.md'
-      - docs/data/release.json
-      - docs/data/capabilities.json
-      - terminal/data/settings-register.json
-      - tools/check
-      - tools/check_links.py
-      - tools/doc_pages.py
-      - tools/release_manifest.py
-      - tools/capability_table.py
-      - tools/settings_register.py
-      - terminal/strata_cli/__init__.py
-      - engine/CMakeLists.txt
-      - app/host/package.json
-      - app/desktop/package.json
+  workflow_dispatch:
 
 permissions:
   contents: read

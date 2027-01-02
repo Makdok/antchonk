@@ -18,7 +18,7 @@ How to install, start, stop and measure it. How the engine works and how it was 
 powershell -ExecutionPolicy Bypass -File rtx\setup.ps1 -Download
 ```
 
-It looks at the card and the RAM, chooses the model file, downloads it and checks it. It also takes the picture reader (1.7 GB), the drafter for cards of 15 GB or more (1.1 GB), three CUDA libraries from NVIDIA's packages on PyPI (557 MB), and Python from nuget.org when the PC has none. Everything stays in the `rtx` folder, without administrator rights. To uninstall, delete the folder.
+It looks at the card and the RAM, chooses the model file, downloads it and checks it. It also takes the picture reader (1.7 GB), the drafter for cards of 15 GB or more (1.1 GB), three CUDA libraries from NVIDIA's packages on PyPI (557 MB), and Python from nuget.org when the PC has none from 3.10 to 3.15. Everything stays in the `rtx` folder, without administrator rights. To uninstall, delete the folder.
 
 A download that was cut goes on from where it stopped: run the same command again. `-Folder D:\models` puts the files elsewhere, or finds the ones you already have.
 

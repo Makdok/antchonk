@@ -9,38 +9,8 @@ name: Backend compile checks
 # ggml comes from the vendored engine/third_party/strata-ggml (frozen at llama.cpp's pin), the same tree the release builds use: nothing is downloaded.
 # Architectures are fewer than the release package's (compile time); the flags that decide which sources and defines are built are the release's.
 
+# antchonk: by hand only (Actions, Run workflow). This is a check of Strata's own pages, programs and tests, which this fork does not maintain.
 on:
-  push:
-    branches: [main]
-    paths:
-      - .github/workflows/backends.yml
-      - engine/CMakeLists.txt
-      - engine/CMakePresets.json
-      - engine/cmake/**
-      - engine/src/**
-      - engine/include/**
-      - engine/third_party/**
-      - engine/sycl/**
-      - engine/metal/**
-      - terminal/setup.py
-      - tools/packaging/build_cuda_linux.sh
-      - tools/packaging/build_hip_linux.sh
-      - tools/packaging/build_sycl_linux.sh
-  pull_request:
-    paths:
-      - .github/workflows/backends.yml
-      - engine/CMakeLists.txt
-      - engine/CMakePresets.json
-      - engine/cmake/**
-      - engine/src/**
-      - engine/include/**
-      - engine/third_party/**
-      - engine/sycl/**
-      - engine/metal/**
-      - terminal/setup.py
-      - tools/packaging/build_cuda_linux.sh
-      - tools/packaging/build_hip_linux.sh
-      - tools/packaging/build_sycl_linux.sh
   workflow_dispatch:
 
 permissions:

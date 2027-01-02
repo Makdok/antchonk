@@ -11,7 +11,7 @@ ready. It can be run again at any time: what is already there is kept, and a dow
   -Folder PATH    where the model files are, or go (default: the folder models, here)
   -NoPictures     without the picture reader, a file of 1.7 GB. It takes no memory between two pictures
   -CheckHash      also compare the files that were not downloaded by this script with the published SHA-256 (minutes)
-  -Python PATH    the python.exe to use, 3.10 or newer, 64-bit (default: the one of this PC, else a private one from nuget.org, 15 MB)
+  -Python PATH    the python.exe to use, 3.10 to 3.15, 64-bit (default: the one of this PC, else a private one from nuget.org, 15 MB)
 #>
 param(
     [string]$Model = '',
@@ -151,11 +151,11 @@ if (-not (Test-Path -LiteralPath $VenvPython)) {
         if (-not (Get-Command $t -ErrorAction SilentlyContinue)) { continue }
         $pre = @(if ($t -eq 'py') { '-3' })
         try { $o = & $t @pre -I -c $code 2>$null | Select-Object -First 1 } catch { continue }          # the Microsoft Store placeholder ends here
-        if ("$o" -match '^3\.(\d+) 64 (.+)$' -and [int]$Matches[1] -ge 10) { $found = $Matches[2].Trim(); break }
+        if ("$o" -match '^3\.(\d+) 64 (.+)$' -and [int]$Matches[1] -in 10..15) { $found = $Matches[2].Trim(); break }
     }
-    if ($Python -and -not $found) { Stop-Setup "$Python is not a 64-bit Python 3.10 or newer." }
+    if ($Python -and -not $found) { Stop-Setup "$Python is not a 64-bit Python 3.10 to 3.15." }
     if (-not $found) {
-        Write-Output "Python: none on this PC, a private one from nuget.org ($($PythonPackage[0]), 15 MB)..."
+        Write-Output "Python: no 64-bit 3.10 to 3.15 on this PC, a private one from nuget.org ($($PythonPackage[0]), 15 MB)..."
         $zip = Join-Path $Data 'python.zip'
         & curl.exe -L --fail --silent --show-error --retry 5 -o $zip "https://api.nuget.org/v3-flatcontainer/python/$($PythonPackage[0])/python.$($PythonPackage[0]).nupkg"
         if ($LASTEXITCODE -ne 0 -or (Get-Sha $zip) -ne $PythonPackage[1]) { Stop-Setup 'the download of Python failed. One way: winget install Python.Python.3.13, then open a new terminal.' }
@@ -167,7 +167,7 @@ if (-not (Test-Path -LiteralPath $VenvPython)) {
     & $found -I -m venv (Join-Path $Here '.venv')
     if ($LASTEXITCODE -ne 0) { Stop-Setup "python -m venv failed (code $LASTEXITCODE)." }
 }
-Invoke-Python 'pip install' @('-I', '-m', 'pip', 'install', '--disable-pip-version-check', '-q', '-r', (Join-Path $Here '..\terminal\requirements.txt'))
+Invoke-Python 'pip install' @('-I', '-m', 'pip', 'install', '--disable-pip-version-check', '-q', '-r', (Join-Path $Here 'requirements.txt'))
 
 # --- The CUDA libraries, next to the engine
 if ($CudaDlls | Where-Object { -not (Test-Path -LiteralPath (Join-Path $EngineDir $_)) }) {
