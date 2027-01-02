@@ -1,6 +1,6 @@
 # Mistral 5 Nano 95B-A7B on an RX 7900 XTX
 
-How to build, start, stop and measure it, under Windows or Linux. The card holds about half of the model, the RAM the rest.
+How to get, check, start and stop it, under Windows or Linux. The card holds about half of the model, the RAM the rest.
 
 | Writing, tokens per second | llama.cpp `b13893` | Strata 0.2.49 | antchonk 0.3.1 | this version |
 |---|---:|---:|---:|---:|
@@ -35,44 +35,51 @@ RX 7900 XTX 24 GB, 6-core desktop processor, 64 GB of DDR4, PCIe 4.0 x16, Window
   - the model, 40 GB: [`NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf`](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) of ISTA-DASLab. The smaller files of that page work too: they are faster, and further from the original model;
   - the drafter, 1.1 GB: [`NemoChonk-Nano-95B-A7B-DMTP5.strata`](https://huggingface.co/strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata) of Strata. It guesses the next words, the model checks them. Without it the model writes half as fast.
 
-## 1. Build
+## 1. Get the engine
 
-It downloads nothing and installs nothing. A few minutes.
+Two ways, same code: a ready-made zip for Windows, or a build of your own, for Windows or Linux.
 
-**Windows.** Install [AMD's HIP SDK 7.2](https://www.amd.com/en/developer/resources/rocm-hub/hip-sdk.html), Visual Studio 2022 or its Build Tools with "Desktop development with C++", and Python 3.10 or newer. Then, in PowerShell:
+**The zip, for Windows.** [Take it from the release](https://github.com/Makdok/antchonk/releases/tag/v0.4-amd), 54 MB, and unpack it. It needs a recent AMD driver (tried with Adrenalin 26.12.1) and [Python](https://www.python.org/downloads/) 3.10 or newer. No SDK, no compiler.
+
+GitHub makes it from the public code, not me: here are [the recipe](../.github/workflows/amd-release.yml) and [its runs](https://github.com/Makdok/antchonk/actions/workflows/amd-release.yml). [GitHub's command-line tool](https://cli.github.com) tells you whether the zip you have really comes from there:
+
+```powershell
+gh attestation verify antchonk-0.4-win64-rx7900xtx.zip --repo Makdok/antchonk
+```
+
+The program is not signed, so Windows or an antivirus may ask about it. Smart App Control, on some Windows 11 PCs, refuses it.
+
+**Your own build, for Windows.** If you would rather not run a program that was built elsewhere. It downloads nothing, installs nothing, and takes a few minutes. Install [AMD's HIP SDK 7.2](https://www.amd.com/en/developer/resources/rocm-hub/hip-sdk.html), Visual Studio 2022 or its Build Tools with "Desktop development with C++", and Python 3.10 or newer. Then, in PowerShell:
 
 ```powershell
 git clone --depth 1 -b main https://github.com/Makdok/antchonk
 cd antchonk
 powershell -ExecutionPolicy Bypass -File amd\build.ps1
-python -m pip install -r terminal\requirements.txt
 ```
 
-**Linux.** Install [ROCm](https://rocm.docs.amd.com/projects/install-on-linux/en/latest/) 7.2 or newer, cmake 3.24 or newer, ninja and Python 3.10 or newer. Of ROCm, `hip-dev`, `hipblas-dev`, `rocm-llvm` and `rocm-device-libs` are enough. Then:
+**Your own build, for Linux.** Install [ROCm](https://rocm.docs.amd.com/projects/install-on-linux/en/latest/) 7.2 or newer, cmake 3.24 or newer, ninja and Python 3.10 or newer. Of ROCm, `hip-dev`, `hipblas-dev`, `rocm-llvm` and `rocm-device-libs` are enough. Then:
 
 ```sh
 git clone --depth 1 -b main https://github.com/Makdok/antchonk
 cd antchonk
 amd/build.sh
-python3 -m venv amd/.venv
-amd/.venv/bin/pip install -r terminal/requirements.txt
 ```
 
 ## 2. Check the card
 
-Every kernel is run on your card and compared with a reference. No model needed, less than a minute:
+Every kernel is run on your card and compared with a reference. No model needed, less than a minute. In the folder of the zip, or of your build:
 
 ```powershell
-build-amd\strata-nemochonk.exe hiptest --exact
+python amd\test.py
 ```
 
 ```sh
-amd/test.sh
+python3 amd/test.py
 ```
 
-It must end with `ALL GOOD`. If it says `ERROR`, stop there: the report names the kernel, and that alone is worth [sending back](../../../issues/new/choose).
+It must say `ALL GOOD`. If it says `ERROR`, stop there: the report names the kernel, and that alone is worth [sending back](../../../issues/new/choose).
 
-With the model, `amd/test.sh /path/to/model.gguf` also measures the speeds and compares the texts, about 10 minutes more, and ends with a short report to paste. Stop the server first: the test needs the whole card. Under Windows, run it from Git Bash.
+With the model file after it, `python amd\test.py C:\path\to\model.gguf` also measures the speeds and compares the texts, about 10 minutes more, and ends with a short report to paste. Stop the server first: the test needs the whole card.
 
 What it said on the card of this page:
 
@@ -91,10 +98,24 @@ text:    64 of the first 64 tokens in a row are the same with both
 
 ## 3. Use it
 
-Close the games and the other models first. Under Windows:
+Once, the Python packages of the server, in a folder of their own. Under Windows:
 
 ```powershell
-python amd\serve.py C:\path\to\NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf
+python -m venv amd\.venv
+amd\.venv\Scripts\python.exe -m pip install -r terminal\requirements.txt
+```
+
+Under Linux:
+
+```sh
+python3 -m venv amd/.venv
+amd/.venv/bin/pip install -r terminal/requirements.txt
+```
+
+Then close the games and the other models, and start it. Under Windows:
+
+```powershell
+amd\.venv\Scripts\python.exe amd\serve.py C:\path\to\NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf
 ```
 
 Under Linux:

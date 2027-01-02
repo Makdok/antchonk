@@ -11,7 +11,7 @@ How to install, start, stop and measure it. How the engine works and how it was 
 
 ## Install
 
-1. Download the zip from the [releases](../../../releases) and unpack it where you like. Or clone this repository and [build the engine](#build-the-engine).
+1. Download the zip of the [latest release](../../../releases/latest) and unpack it where you like. Or clone this repository and [build the engine](#build-the-engine).
 2. Open PowerShell in that folder:
 
 ```powershell

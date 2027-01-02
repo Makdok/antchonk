@@ -57,7 +57,7 @@ Same day for both, 26 December. Once, one of my reads of 18,000 tokens took 12.9
 
 ### Start
 
-1. Download the zip of the [latest release](../../../releases) and unpack it.
+1. Download the zip of the [latest release](../../../releases/latest) and unpack it.
 2. Open PowerShell in its folder. This looks at your card and your RAM, takes the best file they can hold (28 to 40 GB), and downloads it:
 
 ```powershell
@@ -90,9 +90,9 @@ With 32 GB of RAM, the model takes almost all of it: close the browser and the g
 | First word after 12,000 tokens | 8.1 s | 4.4 s | **2.0 s** |
 | First word after 32,000 tokens | 27 s | 12 s | **5.4 s** |
 
-RX 7900 XTX 24 GB, 6-core desktop processor, 64 GB of DDR4, Windows 11, night of 1 to 2 January 2027, each program through its own server with the best settings I found. The more a text looks like what the model has just read, the more words it guesses ahead: a file to rewrite is the best case, a story the worst. [All the figures, what changed, how to build and start it](../amd/README.md)
+RX 7900 XTX 24 GB, 6-core desktop processor, 64 GB of DDR4, Windows 11, night of 1 to 2 January 2027, each program through its own server with the best settings I found. The more a text looks like what the model has just read, the more words it guesses ahead: a file to rewrite is the best case, a story the worst. [All the figures, what changed, how to start it](../amd/README.md)
 
-It has to be built, two commands under Windows or Linux. **You have this card and Linux?** It builds there, passes its self-test and writes the same text as under Windows, which I checked through WSL. Its speed on a real Linux PC is not known yet. [One command](../amd/README.md#2-check-the-card) measures it, and your report would be the first.
+Under Windows, take [the ready-made zip](https://github.com/Makdok/antchonk/releases/tag/v0.4-amd), which GitHub builds from this code, or [build it yourself](../amd/README.md#1-get-the-engine). Under Linux, build it: one command. **You have this card and Linux?** It builds there, passes its self-test and writes the same text as under Windows, which I checked through WSL. Its speed on a real Linux PC is not known yet. [One command](../amd/README.md#2-check-the-card) measures it, and your report would be the first.
 
 On an RX 5600 XT 6 GB (`gfx1010`, Linux) with Contour C2-Lite (28 GB, `--ctx 262144 --kv q8_0 --spec 1 --dmtp5 gguf`), the opt-in `-DNCX_HIP_C2=ON` build reaches 286–329 tok/s reading 4K–18K prompts and 50–55 tok/s writing through the server (47.4 tok/s raw decode without the drafter, 2.5× faster prefill than the generic HIP fallback). [Details and how to build it](../navi10/README.md)
 

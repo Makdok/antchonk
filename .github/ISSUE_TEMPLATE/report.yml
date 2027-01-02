@@ -5,7 +5,7 @@ body:
     id: pc
     attributes:
       label: Your PC
-      description: Card and its memory, driver, processor, RAM, system. The tests (rtx\test.ps1, amd/test.sh) print this line.
+      description: Card and its memory, driver, processor, RAM, system. The tests (rtx\test.ps1, amd/test.py) print this line.
     validations:
       required: true
   - type: textarea

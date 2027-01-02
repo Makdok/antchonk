@@ -7,7 +7,7 @@
   OpenAI API   http://127.0.0.1:8093/v1       model nemochonk-nano-95b-a7b
   Anthropic    http://127.0.0.1:8093          one request at a time, the others wait
 
-Needs the engine (build.ps1 or build.sh) and the Python packages of terminal/requirements.txt: see README.md.
+Needs the engine (the zip, build.ps1 or build.sh) and the Python packages of terminal/requirements.txt: see README.md.
 """
 import argparse
 import json
@@ -22,8 +22,15 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 DATA = HERE / ".data"
 WINDOWS = os.name == "nt"
+ENGINE = ROOT / "build-amd" / ("strata-nemochonk.exe" if WINDOWS else "strata-nemochonk")
 DRAFTER = "NemoChonk-Nano-95B-A7B-DMTP5.strata"
 PACKAGES = ("numpy", "jinja2", "regex", "yaml", "requests", "psutil")
+if sys.stdout:
+    sys.stdout.reconfigure(errors="replace")          # a folder name that the code page of a redirected output does not know must not stop anything
+
+
+def powershell(command):
+    return subprocess.run(["powershell", "-NoProfile", "-Command", command], capture_output=True, text=True).stdout.strip()
 
 
 def card_gib():
@@ -40,17 +47,16 @@ def card_gib():
                     sizes.append(winreg.QueryValueEx(card, "HardwareInformation.qwMemorySize")[0] / 2**30)
             except OSError:
                 pass
-    used = subprocess.run(["powershell", "-NoProfile", "-Command", "(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory |"
-                           " Measure-Object DedicatedUsage -Maximum).Maximum"], capture_output=True, text=True).stdout.strip()
+    used = powershell("(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory | Measure-Object DedicatedUsage -Maximum).Maximum")
     return max(sizes, default=0), int(used or 0) / 2**30
 
 
-def free_ram_gib():
-    """Windows only."""
+def ram_gib():
+    """The RAM, and what is free of it. Windows only."""
     import ctypes
-    status = (ctypes.c_uint64 * 8)(64)          # MEMORYSTATUSEX: its length, then the physical memory and what is free of it
+    status = (ctypes.c_uint64 * 8)(64)          # MEMORYSTATUSEX: its length, then these two
     ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status))
-    return status[2] / 2**30
+    return status[1] / 2**30, status[2] / 2**30
 
 
 def vram_limit():
@@ -70,11 +76,28 @@ def ram_limit():
     """Linux says what is free and what a program may lock: the engine finds its limits by itself. Windows would let it take all the RAM."""
     if not WINDOWS:
         return -1
-    free = free_ram_gib()
+    free = ram_gib()[1]
     ram = 33.5 if free >= 45 else min(28, free - 8)          # IQ3_S has 33 GiB of experts. The engine takes about 8 GiB more than this
     if ram < 1:
         sys.exit(f"Only {free:.0f} GiB of RAM free: close other programs, or give --ram-gib.")
     return ram
+
+
+def engine_env(exe):
+    """Environment of the engine: none of the NCX_ variables of this window, and under Windows the libraries it loads. AMD's driver brings amdhip64_7.dll;
+    hipblas.dll and what it loads are next to the engine in the zip, and in the HIP SDK when the engine was built here."""
+    if not exe.is_file():
+        sys.exit(f"No engine at {exe}: " + ("take the zip, or run build.ps1 (README.md, step 1)." if WINDOWS else "run build.sh first."))
+    env = {k: v for k, v in os.environ.items() if not k.startswith("NCX_")}
+    if WINDOWS:
+        sdk = env.get("HIP_PATH") or max(Path(r"C:\Program Files\AMD\ROCm").glob("*.*"), default=None)
+        if sdk and not (exe.parent / "hipblas.dll").is_file():
+            env["PATH"] = os.pathsep.join([str(Path(sdk) / "bin"), env["PATH"]])
+        folders = [exe.parent, *map(Path, filter(None, env["PATH"].split(os.pathsep)))]
+        for name, where in ("amdhip64_7.dll", "It comes with AMD's driver: install a recent one (Adrenalin 26 or newer)."), ("hipblas.dll", "It is in the zip and in the HIP SDK."):
+            if not any((f / name).is_file() for f in folders):
+                sys.exit(f"{name} was not found. {where}")
+    return env
 
 
 def main():
@@ -86,14 +109,13 @@ def main():
     p.add_argument("--port", type=int, default=8093)
     p.add_argument("--vram-gib", type=float, help="memory of the card for the engine (default: what the other programs leave)")
     p.add_argument("--ram-gib", type=float, help="RAM for the experts (default: 33.5, all of them, when 45 GiB are free, less otherwise; the engine chooses under Linux)")
-    p.add_argument("--exe", type=Path, default=ROOT / "build-amd" / ("strata-nemochonk.exe" if WINDOWS else "strata-nemochonk"), help="another engine")
+    p.add_argument("--exe", type=Path, default=ENGINE, help="another engine")
     p.add_argument("--set", nargs="*", default=[], metavar="NCX_NAME=VALUE", help="switches of the engine, for this start (README.md, step 4)")
     a = p.parse_args()
 
     model, exe = a.model.resolve(), a.exe.resolve()
     drafter = a.drafter.resolve() if a.drafter else model.with_name(DRAFTER)
-    if not exe.is_file():
-        sys.exit(f"No engine at {exe}: run {'build.ps1' if WINDOWS else 'build.sh'} first.")
+    env = engine_env(exe)          # of the NCX_ switches, only those of --set count
     if not model.is_file() or (a.drafter and not drafter.is_file()):
         sys.exit(f"No file at {drafter if model.is_file() else model}")
     look = f"import importlib.util; print(*[m for m in {PACKAGES} if not importlib.util.find_spec(m)])"          # with -I, as the server will run: it sees no package of the user's home
@@ -107,15 +129,12 @@ def main():
     if wrong:
         sys.exit(f"Not understood: {wrong[0]}. Expected: --set NCX_NAME=VALUE")
 
-    env = {k: v for k, v in os.environ.items() if not k.startswith("NCX_")}          # only --set counts
     switches = {}
     vram = vram_limit() if a.vram_gib is None else a.vram_gib
     ram = ram_limit() if a.ram_gib is None else a.ram_gib
     if WINDOWS:
         switches["NCX_PAGEABLE_RAM_GIB"] = "0"          # the experts stay within --ram-gib; the rest of the RAM is left to the other programs
         env["LOCALAPPDATA"] = str(DATA)          # the server keeps its files here, away from an installed Strata
-        sdk = env.get("HIP_PATH") or max(Path(r"C:\Program Files\AMD\ROCm").glob("*.*"), default="")          # hipblas.dll and the libraries it loads
-        env["PATH"] = os.pathsep.join([str(exe.parent), str(Path(sdk) / "bin"), env["PATH"]])
     switches.update(s.split("=", 1) for s in a.set)
     options = ["--kv", "bf16", "--spec", "1", "--conversation-cache-mib", "1024", "--vram-gib", f"{vram:.1f}", "--ram-gib", f"{ram:.1f}"]
     if drafter.is_file():

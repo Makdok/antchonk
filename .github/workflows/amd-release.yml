@@ -1,0 +1,90 @@
+name: AMD release
+
+# The Windows zip for the RX 7900 XTX, made by GitHub from the public code: nothing in it comes from someone's PC, and the attestation proves it.
+#   gh attestation verify <the zip> --repo Makdok/antchonk
+# There is no card on the runner, so the zip is tried on a real one before it is published:
+#   tag v0.4-amd-rc1   builds the zip and puts it in a pre-release
+#   tag v0.4-amd       on the same commit: publishes that very zip, and removes the pre-release
+
+on:
+  push:
+    tags: ['v*-amd', 'v*-amd-rc*']
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  TAG: ${{ github.ref_name }}
+
+jobs:
+  build:
+    name: Build the zip
+    if: contains(github.ref_name, '-amd-rc')
+    runs-on: windows-2022
+    timeout-minutes: 90
+    permissions:
+      contents: write          # the pre-release
+      id-token: write          # the attestation
+      attestations: write
+    env:
+      SDK: AMD-Software-PRO-Edition-26.Q3-Win11-For-HIP.exe
+      SDK_SHA256: 24bc203a10d731c35d3130a652ee2e83097d5d90b3d296810e5bce6745bd8b57
+      ROCM: C:\hip\PFiles64\AMD\ROCm\7.2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: AMD's HIP SDK 7.2.3, unpacked, not installed
+        run: |
+          curl -sSL --fail --retry 5 -o /c/sdk.exe "https://download.amd.com/developer/eula/rocm-hub/$SDK"
+          echo "$SDK_SHA256 */c/sdk.exe" | sha256sum -c
+          7z x -y '-oC:\sdk' 'C:\sdk.exe' 'Packages\Apps\ROCmSDKPackages' > /dev/null
+          for m in SDKCore/ROCm_SDK_Core LibrariesRuntime/ROCm_Libs_RT LibrariesDevelopment/ROCm_Libs_Dev; do
+            MSYS2_ARG_CONV_EXCL='*' msiexec /a "$(cygpath -w "/c/sdk/Packages/Apps/ROCmSDKPackages/$m.msi")" /qn 'TARGETDIR=C:\hip'
+          done
+          ls "$(cygpath -u "$ROCM")/bin/clang++.exe"
+      - name: Build
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File amd/build.ps1 -Rocm "$ROCM" -Jobs 4 2>&1 | tee build.log ||
+            { echo "::error::$(tail -40 build.log | tr -d '\r' | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"; exit 1; }
+      - name: No llama.cpp kernels in the program
+        run: python tools/check_no_mmq.py build-amd/strata-nemochonk.exe
+      - name: Pack
+        run: |
+          v=${TAG#v}
+          powershell -NoProfile -ExecutionPolicy Bypass -File amd/package.ps1 -Version "${v%%-amd*}" -Rocm "$ROCM" | tee pack.log || { echo "::error::$(tail -1 pack.log)"; exit 1; }
+          echo "::notice::$(tail -1 pack.log)"
+      - name: Sign where it comes from
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: amd/dist/*.zip
+      - name: Pre-release
+        run: |
+          gh release create "$TAG" amd/dist/*.zip amd/dist/*.zip.sha256 --verify-tag --prerelease --latest=false --title "$TAG, on trial" \
+            --notes "Built by GitHub, and being tried on a real card. Wait for the release."
+
+  publish:
+    name: Publish the zip that was tried
+    if: ${{ !contains(github.ref_name, '-amd-rc') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      attestations: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          rc=$(gh release list --limit 20 --json tagName --jq "[.[].tagName | select(startswith(\"$TAG-rc\"))][0]")          # the newest
+          gh release download "$rc" --dir dist
+          (cd dist && sha256sum -c ./*.sha256)
+          gh attestation verify dist/*.zip --repo "$GH_REPO" --source-digest "$GITHUB_SHA"          # built by this repository, from this commit
+          v=${TAG#v}
+          gh release create "$TAG" dist/* --verify-tag --latest=false --title "antchonk ${v%%-amd*} for the RX 7900 XTX (Windows)" --notes-file amd/RELEASE.md
+          gh release delete "$rc" --yes --cleanup-tag
