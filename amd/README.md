@@ -2,6 +2,8 @@
 
 How to get, check, start and stop it, under Windows or Linux. The card holds about half of the model, the RAM the rest.
 
+**Less than 32 GB of RAM, or more speed?** [Qwen4-35B-A3B](QWEN4.md) fits whole on the same card, needs 16 GB of RAM, and writes almost twice as fast.
+
 | Writing, tokens per second | llama.cpp `b13893` | Strata 0.2.49 | antchonk 0.3.1 | this version |
 |---|---:|---:|---:|---:|
 | a file of 184 lines, rewritten with one name changed | 77 to 82 | 164 to 200 | 197 to 210 | **489 to 503** |

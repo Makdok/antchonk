@@ -9,6 +9,23 @@
 
 #include "dp4a_rdna1.hpp"
 
+// The compiler of the HIP SDK 7.2 for Windows (clang 21) may move v_permlane16, v_permlanex16 and a DPP8 move into the branch that uses their result.
+// In `v += exchange(v); if (lane == 0) out = v;` the exchange then runs with lane 0 alone: the lanes it reads are off, and half of the sum is lost.
+// The empty instruction uses the result where the exchange is written, so nothing is left to move. It costs no instruction. clang 23 does not need it.
+// STRATA_VERSION: for the engines of engine/CMakeLists.txt. The Nemotron engine has the same thing of its own (src/nemochonk/ncx_amd/ncx_hip_lanes.cuh).
+#if defined(__HIP_DEVICE_COMPILE__) && defined(STRATA_VERSION) && __clang_major__ < 23
+namespace strata::hip_compat {
+template <typename T>
+__device__ __forceinline__ T keep_exchange(T v) {
+    __asm__ volatile("" : "+v"(v));
+    return v;
+}
+}  // namespace strata::hip_compat
+#define __builtin_amdgcn_permlane16(...) ::strata::hip_compat::keep_exchange(__builtin_amdgcn_permlane16(__VA_ARGS__))
+#define __builtin_amdgcn_permlanex16(...) ::strata::hip_compat::keep_exchange(__builtin_amdgcn_permlanex16(__VA_ARGS__))
+#define __builtin_amdgcn_mov_dpp8(...) ::strata::hip_compat::keep_exchange(__builtin_amdgcn_mov_dpp8(__VA_ARGS__))
+#endif
+
 namespace strata::hip_compat {
 
 __device__ __forceinline__ int signed_byte(uint32_t word, int lane) {

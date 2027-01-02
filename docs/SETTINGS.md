@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (799)
+## Switches you can turn on (802)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -525,6 +525,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_PF_FUSED_NATIVE` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md), [DETAILS.md](DETAILS.md) |
 | `STRATA_PF_FUSED_NT` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_PF_FUSED_Q2N` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
+| `STRATA_PF_FUSED_Q4D` | on / off | AMD | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_PF_FUSED_SM75` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_PF_FUSED_WS` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_PF_FUSE_INJECT` | on / off | NVIDIA | - |
@@ -615,6 +616,8 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_Q36_PEER_SWAP_QUIET` | on / off | NVIDIA and AMD | - |
 | `STRATA_Q36_READ_WINDOWS` | number | NVIDIA and AMD | [QWEN36.md](QWEN36.md) |
 | `STRATA_Q36_VERIFY` | on / off | NVIDIA and AMD | [QWEN36.md](QWEN36.md) |
+| `STRATA_Q4R` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_Q4R_LEAN` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_Q4S_EXACT` | on / off | NVIDIA and AMD, Intel Arc | - |
 | `STRATA_Q4S_PCIE_TIER_KEEP_MIB` | number | NVIDIA and AMD | - |
 | `STRATA_Q4S_PCIE_TIER_MIB` | number | NVIDIA and AMD | - |
@@ -816,7 +819,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_XTX_Q4` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_ZERO_COPY_COMBINE` | number | NVIDIA and AMD | - |
 
-## Switches that go back to earlier behaviour (311)
+## Switches that go back to earlier behaviour (314)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -1041,6 +1044,9 @@ version made it the default.
 | `STRATA_Q2_WARP` | on / off | NVIDIA and AMD | v0.2.16 | [DETAILS.md](DETAILS.md) |
 | `STRATA_Q36_CHUNK` | number | NVIDIA and AMD | v0.2.16 | [QWEN36.md](QWEN36.md) |
 | `STRATA_Q36_KEEP_STAGING` | on / off | NVIDIA and AMD | v0.2.17 | - |
+| `STRATA_Q4R_AHEAD` | on / off | AMD | - | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_Q4R_PRIORITY` | on / off | NVIDIA and AMD | - | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_Q4R_SIEVE` | on / off | NVIDIA and AMD | - | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_Q4S_DEC_SG16` | on / off | Intel Arc | - | - |
 | `STRATA_Q4S_I8_XMX` | on / off | Intel Arc | - | - |
 | `STRATA_Q4S_PCIE_TIER` | on / off | NVIDIA and AMD | v0.2.32 | - |

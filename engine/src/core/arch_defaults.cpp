@@ -395,6 +395,15 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
         const bool win11 = false;
 #endif
         if (!integrated) {
+            if (const char* q4r = std::getenv("STRATA_Q4R"); q4r != nullptr && q4r[0] == '1' && strata::kernels::gfx_arch_is(gcn_arch, "gfx1100")) {
+                // what goes with the decode path of src/q4radeon: it reads the rows as the file has them, so no packed copies (1.6 GiB); the prompt on the Q4_OPT
+                // paths, its experts on the FP16 matrix cores with their Q4_K down too, its recurrence 16 tokens at a time; the drafter's cache as a ring of the
+                // cells it looks at (--mtp-window); the dense matrices in one piece (480 MiB less: HIP gives each of the 283 smaller than 4 MiB the next power of
+                // two).  A switch you set is kept.
+                for (const auto& kv : std::vector<std::pair<std::string, std::string>>{{"STRATA_Q8_PACKED", "0"}, {"STRATA_Q6_PACKED", "0"}, {"STRATA_XTX_Q4", "1"}, {"STRATA_PF_FUSED_Q4D", "1"},
+                                                                                       {"STRATA_GDN_CHUNKED", "1"}, {"STRATA_MTP_SLIM", "1"}, {"STRATA_NATIVE_DENSE_ARENA", "1"}})
+                    if (std::getenv(kv.first.c_str()) == nullptr) set_default(kv);
+            }
             std::vector<std::string> ex11;
             for (const auto& kv : gfx11_discrete_exact_env(gcn_arch, win11)) {
                 if (std::getenv(kv.first.c_str()) != nullptr) continue;

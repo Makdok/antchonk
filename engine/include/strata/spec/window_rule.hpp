@@ -26,6 +26,7 @@ struct WindowRuleIn {
     double spec_min_p = 0.0;     ///< --spec-min-p: stop at the first draft whose probability is below it (0: off)
     double draft_conf = 0.0;     ///< --draft-conf: DFlash2's window ends where the product of the probabilities falls below it (0: off)
     const float* dprob = nullptr;   ///< the drafts' probabilities, dprob[j] for draft j (the row j + 1 of the window)
+    int ahead_rows = 0;          ///< MtpDrafter::ahead_rows(): the card runs this window already, no rule is left to apply (0: it does not)
 };
 
 /// The cost-aware MTP window applies only to the MTP chain's own candidates.
@@ -109,6 +110,7 @@ inline bool mtp_continue_draft(float pj, float min_p, float cum_tau, float& cum_
 }
 
 inline int choose_window_with_cum_tau(const WindowRuleIn& in, float cum_tau) {
+    if (in.use_mtp && in.draft_on && !in.df2_active && !in.first_window && in.ahead_rows > 0) return in.ahead_rows;
     int T = in.start;
     if (cost_window_applies(in.use_mtp, in.spec_cost, in.df2_active, in.first_window)) {
         T = std::clamp(in.chain_rows, 1, in.cap);

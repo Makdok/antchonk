@@ -331,7 +331,8 @@ them in the server config's `env`, or in the shell.
 | `STRATA_SCORES_THREAD` | gfx12, gfx1100 | gfx12: on; gfx1100: `=1` | Exact long-prompt QSA scorer (below). `=0` off. |
 | `STRATA_SELECT_WMMA=1` | gfx12 | Off | Matrix-core block scorer for the QSA top-k; selects slightly differently |
 | `STRATA_HC_Q8` | gfx12, gfx1151 | On | 8-bit hyper-connection weights; `=0` restores the bf16 read ([below](#strix-halo-8-bit-hyper-connection-weights-default-on-gfx1151)) |
-| `STRATA_GDN_CHUNKED=1` | gfx11 | Off | Chunked prompt GDN (next section) |
+| `STRATA_GDN_CHUNKED=1` | gfx11 | Off; on with `STRATA_Q4R=1` | Chunked prompt GDN (next section) |
+| `STRATA_PF_FUSED_Q4D=1` | gfx11 | Off; on with `STRATA_Q4R=1` | Prompt experts with an IQ3_S / IQ4_XS gate/up and a Q4_K `down` on the FP16 matrix-core kernel ([measured](#rx-7900-xtx-a-decode-path-of-its-own-strata_q4r1)) |
 | `STRATA_PF_GEMM`, `STRATA_PF_PAD` | gfx11 only | Off | RDNA4 runs neither; the engine does not pad where no kernel reads the stride |
 | `STRATA_HIP_ROUTER_OLD=1` | all HIP | Off | Run the portable MoE router kernel instead of the fast one |
 | `STRATA_PREFILL_WARM=0` | all | On | Turn off the warm-up BF16 and FP16 products run while the expert arena loads |
@@ -359,8 +360,9 @@ token-by-token FP32 recurrence. The CUDA switch of the same name uses a separate
 here.
 
 The HIP path accepts gfx1100, gfx1101, gfx1102, gfx1150, gfx1151 and gfx1152 and prompt chunks of at least 64 tokens. Other cards,
-shorter chunks, an output row stride not divisible by eight, and `STRATA_GDN_REC_HEADS` use the existing recurrence. Speed
-and numerical checks were run on gfx1151 only.
+shorter chunks, an output row stride not divisible by eight, and `STRATA_GDN_REC_HEADS` use the existing recurrence. The
+figures of this section are from gfx1151; an RX 7900 XTX gains 4 to 6 % with Qwen4-35B-A3B UD-Q3_K_XL
+([measured](#rx-7900-xtx-a-decode-path-of-its-own-strata_q4r1)).
 
 > **Measured on:** Ryzen AI Max+ 395 (gfx1151), ROCm 7.14.1, UD-IQ4_XS, engine version not recorded, whole-prompt `prompt_ms`, 11 alternating
 > pairs per row, geometric mean of off / on. "Section 5" is the nine variables of STRIX_HALO.md section 5; "defaults" is the
@@ -751,6 +753,77 @@ card, or a machine with another GPU visible to strata, prints one refusal line a
 
 Like the CUDA Q4_OPT build it changes the answers in the last bits: the router on the logits picks the same experts as the full
 softmax, but its weights are within fp32 rounding of it, so greedy text can diverge after some tokens.
+
+## RX 7900 XTX: a decode path of its own (`STRATA_Q4R=1`)
+
+`STRATA_Q4R=1` writes the answer of Qwen4-35B-A3B on a decode path made for gfx1100 (`engine/src/q4radeon`). Loading, reading the
+prompt, the caches, the sampler settings and the server stay those of the engine. It is off by default; unset, nothing changes.
+[`amd/QWEN4.md`](../amd/QWEN4.md) has the build, a check of the card and a launcher with the settings below.
+
+It runs when all of this is true, and says on stderr why not otherwise (the engine's own graphs then take over, token by token):
+
+- one RX 7900 XTX, every expert in its memory (`--expert-cache`), in the order of the file (an `--expert-profile` in natural order);
+- the UD-Q3_K_XL types: Q8_0 dense matrices, IQ3_S or IQ4_XS experts with Q4_K `down`, a Q6_K head, an IQ4_NL embedding;
+- `--kv int8`, one conversation at a time.
+
+What it does: every kernel of a step is launched at once and waits for the values it needs, so the card never stands still between two
+kernels; the next step is launched while this one runs, and the card itself finds out which drafted tokens hold, drafts again (MTP, or a passage
+copied from the text) and draws the token (temperature, top-k up to 64, top-p, min-p, repetition / frequency / presence penalties over the last
+64 tokens). With the same seed it draws the same token as the engine's sampler. Grammars, token masks and logit bias still work: the engine
+draws, one step at a time.
+
+With it these defaults change, unless you set them: `STRATA_Q8_PACKED=0`, `STRATA_Q6_PACKED=0` (packed copies it does not read, 1.6 GiB),
+`STRATA_XTX_Q4=1`, `STRATA_PF_FUSED_Q4D=1` and `STRATA_GDN_CHUNKED=1` (faster prompts, below), `STRATA_MTP_SLIM=1`, `STRATA_NATIVE_DENSE_ARENA=1` (the dense matrices in one piece, 480 MiB less) and
+`--mtp-window 2048`. Under Windows the engine takes a priority just above the other programs (`STRATA_Q4R_PRIORITY=0` leaves it).
+
+> **Measured on:** RX 7900 XTX 24 GB, 6-core desktop processor, 64 GB of DDR4, Windows 11, HIP SDK 7.2.3, UD-Q3_K_XL of 7 December 2026 (the engine's own graphs: of
+> 4 December, the same but for the drafter), int8 K/V, context 32,768, 256 tokens written after a French question / a request for code / a text of 2,787 tokens, temperature 0, tokens per second.
+
+| | without drafts | with the drafter |
+| --- | --- | --- |
+| the engine's own graphs | 130 / 124 / 127 | 161 / 192 / 180 (`--spec 3`) |
+| `STRATA_Q4R=1` | 320 / 320 / 304 | 436 / 551 / 476 (`--spec 8 --mtp-max-t 4`) |
+| the same with `STRATA_Q4R_LEAN` (below) | 345 / 345 / 324 | 469 / 577 / 493 |
+
+The more the answer repeats what the conversation holds, the faster it goes: a file of 2,344 tokens given back whole is written at 987 tokens per
+second, sentences with one word changed at 924. `--spec 8` is for those copied passages, 8 tokens a step; the drafter itself never guesses more than 3,
+hence `--mtp-max-t 4`.
+
+Like `STRATA_XTX_Q4` it changes the answers in the last bits, so greedy text can part from the engine's own graphs at a near tie. Scored while
+writing 34,799 tokens of text, Python and C++, the perplexity is 2.1255 against 2.1252, +0.018 % (standard error 0.095 %). With and without
+drafts, and for 1 to 8 tokens per step, it writes the same text.
+
+**Prompts** are read by the engine's own kernels. Two switches that `STRATA_Q4R=1` turns on make them a third faster with this file. `STRATA_PF_FUSED_Q4D=1` lets the FP16
+matrix-core experts kernel take an IQ3_S or IQ4_XS gate/up with a Q4_K `down`, the pair of all 40 layers here. It could decode both, but its rule did not know the pair, and the
+layers ran on the int8 dot products. `STRATA_GDN_CHUNKED=1` is the [chunked recurrence](#opt-in-chunked-prompt-gdn-on-gfx11). `=0` turns either off.
+
+> **Measured on:** the same PC, `--max-context 131072 --prefill 4096 --no-prefill-borrow`, n-gram table read from the SSD, tokens read per second, median of three prompts that share nothing.
+
+| Prompt | 1,027 tokens | 4,062 | 12,192 | 32,862 |
+| --- | --- | --- | --- | --- |
+| both off | 3,215 | 4,108 | 4,444 | 4,438 |
+| `STRATA_PF_FUSED_Q4D=1` | 4,118 | 5,177 | 5,647 | 5,618 |
+| both on | 4,274 | 5,495 | 6,009 | 5,969 |
+
+Scored on 55,814 tokens of prose, Python and C++ that follow 6,000 or 30,720 tokens read this way, both on against both off: perplexity -0.10 % with `--no-prefill-borrow`, -0.02 %
+with slots borrowed from the expert cache (standard error 0.06 %), the same best token 97.8 % and 97.9 % of the time. And the same tokens read a few at a time by the decode path are as
+far from all of them: KL 0.0081 with both off, 0.0082 and 0.0084 with both on (standard error 0.0003 at most), over 26,292 tokens.
+
+Borrowed slots or not, the last bits can differ, and so can a greedy text at a near tie: the two cut a long prompt at other places. And even in a prompt of one chunk, the n-gram block
+takes another dense product for a last sub-batch under 64 tokens, and the room there is sets the size of the sub-batches. `STRATA_PLE_BATCH_CAP=2048` fixes that size.
+
+`STRATA_Q4R_LEAN=<path of terminal/data/qwen4_dense_inputs.bin>` reads most of the dense matrices on 6 bits a weight instead of 8: 1.46 GB a token instead of
+1.85. It is off by default, because the model is then no longer exactly that of the file. Every Q8_0 block is rounded once, in its place, when the model is
+there (0.3 s), so the prompts, the engine's own graphs and the steps read the same numbers; no memory is added but 41 MB for the drafter. The file holds the
+mean and the spread of what goes into each matrix, and the rounding takes back the error it makes on that mean. The second matrix of the hyper-connections stays
+on 8 bits: with that one alone on 5, a tenth of the weights, the perplexity grows by 13 %. Scored while writing 223,123 tokens of prose, web pages, Python and
+C++, against the 8 bits: perplexity +0.026 % (standard error 0.041 %), the same best token 97.3 % of the time, where a change of the last bits alone gives 97.7 %.
+
+For checks: `STRATA_Q4R_STATS=1` prints the time of the steps of each width, `STRATA_Q4R_SIEVE=0` reads the whole head for every token,
+`STRATA_Q4R_GUESSES=1` lets the engine draw and draft and only compares, `STRATA_Q4R_CHECK=1` runs every window a second time through the engine's
+graphs and prints how far apart the logits are. `STRATA_Q4R_AHEAD=0` launches every kernel after all those it waits for: Linux always does,
+because a barrier that AMD's runtime adds by itself may come between two launches there. `-DSTRATA_Q4R_PROBES=ON` builds `q4r-layer`, `q4r-lean`,
+`q4r-more`, `q4r-draft`, `q4r-select` and `q4r-sieve`, which compare each kernel with the same sum in plain host code, without a model.
 
 ## gfx906 (Instinct MI50 / MI60, Radeon VII): wave64, built from source
 

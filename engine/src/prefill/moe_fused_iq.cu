@@ -3552,6 +3552,13 @@ bool kqp_strix_h11p_wanted() {
     const int m = strata::core::kqp_amd_pf_mode();
     return kqp_strix_pf_on() && (m == 0 || m == 1);
 }
+// STRATA_PF_FUSED_Q4D=1 (gfx11 with STRATA_PF_F16=2; STRATA_Q4R=1 sets it): a Q4_K down behind an i-quant gate/up (all 40 layers of Qwen4-35B-A3B's UD-Q3_K_XL) on
+// native_h11p_kernel, which puts the blocks' minimum into the FP16 weights and so needs none of the code sums that only a K-quant gate/up writes for the int8 kernels.
+// Unset, such a layer runs on the int8 dot products (native_expert_i8), its tokens grouped by the host, and one of them keeps the larger buffers of that path (fused_ring).
+bool q4d_h11p(int gu_type, int d_type) {
+    static const bool on = [] { const char* v = std::getenv("STRATA_PF_FUSED_Q4D"); return v != nullptr && v[0] == '1'; }();
+    return on && d_type == T_Q4_K && f16_gu(gu_type) && D_ROWS_K % 256 == 0 && dev_info().g11_wmma && !dev_info().w12 && h11p_wanted();
+}
 #endif
 bool gu_covered(int t) {
     return t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS || t == T_IQ3_S || t == T_IQ4_XS
@@ -4310,6 +4317,7 @@ bool native_supported(int gu_type, int d_type) {
         const DevInfo& d = dev_info();
         if (d.ok && ((d.w12 && kqp_r9700_pf_on()) || (d.g1151 && kqp_strix_pf_on())) && kqp_takes_pair(gu_type, d_type)) return true;
     }
+    if (q4d_h11p(gu_type, d_type)) return dev_info().ok && requested();
 #endif
     // default: only these three; the Q2_0 one (148-amd) is on Linux only: on Windows it is opt-in (STRATA_PF_FUSED=1) until tested there.
     // AMD-Q (owner decision 10-31): the IQ2_S and IQ4_XS gate/up layers too (the IQ3_S pack's 21 layers that kept MMQ), Linux only like the Q2_0 entry.
@@ -4410,6 +4418,7 @@ bool h11p_takes_pair(int gu_type, int d_type) {
     if (dev_info().w12 && kqp_r9700_h12p_wanted()) return kqp_takes_pair(gu_type, d_type);
     if (dev_info().w12 && r9700_h12p_wanted()) return r9700_takes_pair(gu_type, d_type);
     if (dev_info().g1151 && !dev_info().w12 && kqp_strix_h11p_wanted()) return kqp_takes_pair(gu_type, d_type);
+    if (q4d_h11p(gu_type, d_type)) return true;
     if (gu_type == T_NVFP4 && d_type == T_NVFP4) return true;
     const bool gu_ok = gu_type == T_IQ2_XXS || gu_type == T_IQ2_XS || gu_type == T_IQ2_S ||
                        gu_type == T_IQ3_XXS || gu_type == T_IQ3_S || gu_type == T_IQ4_XS ||
@@ -4535,7 +4544,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     // (d_covered_on says nothing for a K-quant down by itself: behind an i-quant gate/up it has no code sums to read, native_supported only takes it behind Q4_K / Q5_K)
     const bool kqd_pair = kKqDownGeo && d.kqd && ((g.gu_type == T_Q4_K || g.gu_type == T_Q5_K) && (g.d_type == T_Q5_K || g.d_type == T_Q6_K) || (g.gu_type == T_Q6_K && g.d_type == T_Q6_K && d.q6k) || (g.gu_type == T_IQ4_XS && g.d_type == T_Q4_K && d.kqd4));
 #else
-    constexpr bool kqd_pair = false;
+    const bool kqd_pair = q4d_h11p(g.gu_type, g.d_type);
 #endif
     const bool gu_ok = gu_covered(g.gu_type) &&
                        (!iq_down_format(g.d_type) || strata::prefill::fused_tile::default_gate_format(g.gu_type)
@@ -4777,6 +4786,10 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
 #undef STRATA_NH_D
             ck(cudaGetLastError(), "experts_native (h11p)");
             return;
+        }
+        if (kqd_pair) {   // (the kernels below have no Q4_K down without code sums)
+            std::fprintf(stderr, "prefill fused experts (native): STRATA_PF_FUSED_Q4D needs the FP16 layer input and FP16 H rows\n");
+            std::exit(1);
         }
         // Strix Halo (gfx1151, STRATA_HALO_Q4=1 fast mode): Register-Direct Wave32 INT8 WMMA for UD-Q6_K_XL (Q6_K/Q6_K,
         // Q6_K/Q8_0) and UD-Q8_K_XL (Q8_0/Q8_0) routed experts (zero weight LDS, zero K-loop barriers, 118.8 TOPS INT8 WMMA).

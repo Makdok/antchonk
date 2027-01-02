@@ -2916,6 +2916,15 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     if (result) { *result = {}; if (n_drafts) *n_drafts = 0; }
     if (kv_skipped_) { err = "mtp: this drafter owns shared weights only (no private K/V)"; return false; }
     if (!decode_ready(err)) return false;   // the steps read the 512 experts (record_rest)
+    ahead_rows_ = 0;
+    if (const int n = ahead_ ? ahead_(p, a, drafts) : -1; n >= 0) {
+        for (int j = 0; j < max_t_ - 1; ++j) { if (j >= n) drafts[j] = 0; if (probs) probs[j] = j < n ? 1.0f : 0.0f; }
+        if (n_drafts) *n_drafts = n;
+        if (result) *result = {n, max_drafts()};
+        ahead_rows_ = n + 1;
+        ++rounds;
+        return true;
+    }
 #if defined(STRATA_GPU_METAL)
     {
         if (strata::spec::mtp_conf_tau_env() > 0.0f || strata::spec::mtp_stoch_tau_env() > 0.0f)

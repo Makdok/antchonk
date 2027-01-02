@@ -1482,6 +1482,8 @@ struct Options {
     /// it there instead of the MTP's drafts, where the MTP's own first guess agrees and the draft policy expects it to
     /// pay (strata/spec/draft_policy.hpp).  On by default; 0 = MTP only.
     int suffix_draft = 3;
+    bool suffix_draft_given = false;
+    int q4r_passage = 4;   ///< STRATA_Q4R=1: the same, looked for by src/q4radeon
     /// The MTP's own window cap (0 = --spec): with --spec 6 --mtp-max-t 4 the long windows come from suffix matches.
     int mtp_max_t = 0;
     bool mtp_max_t_set = false;
@@ -4772,7 +4774,7 @@ int main(int argc, char** argv) {
         }
         // Third chain segment to stay well below MSVC's 128 nested-block limit (C1061).
         if (!parsed) {
-        if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(next("--suffix-draft")));
+        if (a == "--suffix-draft") { o.suffix_draft = std::max(0, std::atoi(next("--suffix-draft"))); o.suffix_draft_given = true; }
         else if (a == "--mtp-max-t") { o.mtp_max_t = std::max(0, std::atoi(next("--mtp-max-t"))); o.mtp_max_t_set = true; }
         else if (a == "--lookup-max-t") o.lookup_max_t = std::max(0, std::atoi(next("--lookup-max-t")));
         else if (a == "--lookup-sizes") o.lookup_sizes = next("--lookup-sizes");
@@ -6070,6 +6072,10 @@ int main(int argc, char** argv) {
         }
     }
 #endif
+    if (const char* q4r = ::strata::program::RuntimeConfig::value("STRATA_Q4R"); q4r != nullptr && q4r[0] == '1') {
+        if (o.suffix_draft_given) o.q4r_passage = o.suffix_draft;
+        o.suffix_draft = 0;   // its windows would be wider than the steps of src/q4radeon, and go to the graphs: that path looks for the passages by itself
+    }
     if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 0) {
         o.mtp_max_t = o.spec;
         const int s_lim = (strata::core::r9700_q4_active() || strata::core::kqp_draft_active()
@@ -10877,6 +10883,8 @@ int main(int argc, char** argv) {
             else if (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_MTP_FULL_KV", false)) o.mtp_window = 0;
             else o.mtp_window = 16384;
         }
+        if (const char* q4r = ::strata::program::RuntimeConfig::value("STRATA_Q4R"); !o.mtp.empty() && !o.mtp_window_given && q4r != nullptr && q4r[0] == '1')
+            o.mtp_window = 2048;   // as far as the drafter of src/q4radeon looks: 70.2 % of its guesses are right against 70.0 % with 32,768
         const bool want_skip_mtp_kv = batch_direct_slot && batch_mtp && !batch_df2_wanted && !o.mtp.empty() && !strata::core::mtp_prefix_cascade_env();
         uint64_t saved_mtp_kv_bytes = 0;
         if (want_skip_mtp_kv) {
@@ -18031,6 +18039,7 @@ int main(int argc, char** argv) {
             if (!o.lookup_sizes.empty()) o.lookup_sizes += "," + std::to_string(o.spec);   // (the listed sizes may all be wider)
         }
         if (prefill_head_alias_bound && use_mtp) mtp.set_window_R(ver.final_R_all());
+        if (use_mtp && !pipe) ver.set_drafter(&mtp);
         if (peer.valid()) {
             peer.set_target_flag(ver.h_flag());
             peer.bind_verifier_buffers(0, ver.h_seq(), ver.h_flag(), ver.h_x(), ver.h_ids(), ver.h_ymiss());
@@ -34328,13 +34337,14 @@ int main(int argc, char** argv) {
                     if (first_window && merge_T > 0) T = merge_T;   // STRATA_ADMIT_MERGE_FIRST: the prompt's last tokens ride in this window
                 } else {
                     const bool req_draft_on = draft_on && !solo_mtp_oom_skip;
+                    const int card_rows = use_mtp && req_draft_on && !req_df2 && !first_window ? active_mtp().ahead_rows() : 0;   // STRATA_Q4R=1: the window the card runs already
                     T = req_draft_on ? S_mtp : 1;   // no drafter: one token a round unless a lookup draft fires
                     {   // the window rule of this request's ACTIVE source (spec/window_rule.hpp), as in the CLI loop: the MTP chain's cost rule
                         // and probabilities do not govern DFlash2's candidates, though the MTP may stay loaded beside it
                         strata::spec::WindowRuleIn wr;
                         wr.use_mtp = use_mtp && !solo_mtp_oom_skip; wr.draft_on = req_draft_on; wr.df2_active = req_df2; wr.spec_cost = spec_cost; wr.first_window = first_window;
                         wr.chain_rows = chain_rows; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = req_spec_min_p;
-                        wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
+                        wr.draft_conf = o.draft_conf; wr.dprob = dprob.data(); wr.ahead_rows = card_rows;
                         T = strata::spec::choose_window(wr);
                     }
                     if (o.bw_deep_spec && req_df2 && req_draft_on && !first_window && !srv_have_tree && srv_bw_avail_k > S_mtp - 1) {
@@ -34344,7 +34354,7 @@ int main(int argc, char** argv) {
                     if (first_window) T = merge_T > 0 ? merge_T : 1;
                     // a repeat of earlier context (prompt lookup) where the MTP's own first guess agrees: the policy takes it
                     // when its expected tokens per ms, from the measured acceptance and window costs, beat the MTP window's
-                    if (spans && !first_window && req_draft_on && !srv_mtp_tree && !merged && !dfr_lookup) {
+                    if (spans && !first_window && req_draft_on && !srv_mtp_tree && !merged && !dfr_lookup && card_rows == 0) {
                         // The lookup window may be narrower than the output budget, including after a VRAM retry.
                         span=serving_control.offer_span(std::min<int64_t>({S_look, cap_now() - produced_n, o.max_context - p}));
                         if(span.width) {
@@ -34352,7 +34362,7 @@ int main(int argc, char** argv) {
                             std::copy_n(span.ids.begin(),T-1,drafts.begin());
                         }
                     }
-                    if (!spans && o.suffix_draft > 0 && !first_window && !dfr_lookup && !sam_fast_skip_round) {
+                    if (!spans && o.suffix_draft > 0 && !first_window && !dfr_lookup && !sam_fast_skip_round && card_rows == 0) {
                         const int k = sfx_propose_once(S_look - 1);
                         sfx_match = sfx_cached_match;
                         if (df2_trace != nullptr) {
@@ -34896,9 +34906,11 @@ int main(int argc, char** argv) {
                         // was staged, and the drafted rows read unwritten slots.)
                         strata::kernels::penalty_rows(consumed.data() + pen_gen0, (int64_t) (consumed.size() - pen_gen0), window.data(), T,
                                                       hist_n, hist_stage.data());
-                        const strata::core::OnDevice on_h(hist_dev);
-                        cudaMemcpy(d_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice);
+                        if (!ver.takes_history(hist_stage.data(), hist_n)) {
+                            const strata::core::OnDevice on_h(hist_dev);
+                            cudaMemcpy(d_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice);
+                        }
                     }
                 }
                 // the elastic K/V or lazy host copy: the window's cells and the drafter's beyond them
@@ -34957,6 +34969,7 @@ int main(int argc, char** argv) {
                 if (indexed) {
                     run_ok = verify_direct();
                 } else {
+                    if (!srv_round_tree) ver.knows_text(consumed.data(), (int64_t) consumed.size(), o.q4r_passage);
                     run_ok = srv_round_tree ? ver.run_tree16(T, srv_tree16, p, decode_pool_fn, win_pool_user, outv.data(), err)
                                             : ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
                 }

@@ -2,7 +2,7 @@
 
 # antchonk
 
-**Mistral 5 Nano 95B-A7B on a single consumer graphics card: an NVIDIA RTX with 8 GB or more, or an RX 7900 XTX.**
+**Mistral 5 Nano 95B-A7B on a single consumer graphics card: an NVIDIA RTX with 8 GB or more, or an RX 7900 XTX. And Qwen4-35B-A3B on the RX 7900 XTX.**
 
 An ant carries many times its own weight. Here, a card of 8 GB runs a model file of 28 GB, with the help of the RAM. It reads pictures too.
 
@@ -14,6 +14,7 @@ antchonk is an unofficial fork of [Strata](https://github.com/Niko1221/Strata) 0
 |---|---|---|
 | NVIDIA RTX 30, 40 or 50 with 8 GB or more, 32 GB of RAM, Windows | **[rtx/](../rtx/README.md)** | an RTX 5060 8 GB, and by users an [RTX 3070 8 GB](https://github.com/Makdok/antchonk/issues/7), an [RTX 5070 12 GB](https://github.com/Makdok/antchonk/issues/1), an [RTX 5070 Ti 16 GB](https://github.com/Makdok/antchonk/issues/6) and a [laptop RTX 5070 Ti 12 GB](https://github.com/Makdok/antchonk/issues/5) |
 | AMD RX 7900 XTX, 32 GB of RAM or more (48 for the full speed), Windows or Linux | **[amd/](../amd/README.md)** | an RX 7900 XTX 24 GB, under Windows. Under Linux, version 0.3 [by a user](https://github.com/Makdok/antchonk/pull/2); [the new one waits for a tester](../amd/README.md#limits) |
+| AMD RX 7900 XTX, 16 GB of RAM or more, Windows or Linux: Qwen4-35B-A3B | **[amd/QWEN4.md](../amd/QWEN4.md)** | an RX 7900 XTX 24 GB, under Windows. Linux waits for a tester |
 | AMD RX 5600 XT 6 GB (Navi 10 / RDNA1), Linux | **[navi10/](../navi10/README.md)** | an RX 5600 XT 6 GB (`gfx1010`), 32 GB of RAM, [by a user](https://github.com/Makdok/antchonk/pull/4) |
 | another card, another system or another model | [Strata](https://github.com/Niko1221/Strata) or [llama.cpp](https://github.com/ggml-org/llama.cpp) | |
 

@@ -61970,6 +61970,51 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PF_FUSED_Q4D",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/moe_fused_iq.cu",
+     "line": 3559,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [
+    {
+     "file": "engine/src/core/arch_defaults.cpp",
+     "line": 403,
+     "value": "1",
+     "arch": "?"
+    }
+   ],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:335",
+    "docs/AMD_HIP.md:776",
+    "docs/AMD_HIP.md:796",
+    "docs/AMD_HIP.md:805"
+   ],
+   "first_commit": "6b382d39b0",
+   "first_date": "2027-01-02",
+   "since": null,
+   "last_commit": "6b382d39b0",
+   "last_date": "2027-01-02",
+   "status": "opt-in",
+   "owner": "",
+   "note": "RDNA3 with STRATA_PF_F16=2 (gfx11): prompt experts with an IQ3_S or IQ4_XS gate/up and a Q4_K down on the FP16 matrix-core kernel instead of the int8 dot products; STRATA_Q4R=1 sets it",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PF_FUSED_Q50",
    "backends": [
     "cuda-hip",
@@ -73303,6 +73348,400 @@
    "status": "default",
    "owner": "cuda",
    "note": "Default-on on GB10 sm_121 via nv_defaults: packed Q4_0/Q5_0 MMVQ decode (PR #9620).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4R",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/arch_defaults.cpp",
+     "line": 398,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 6075,
+     "backend": "cuda-hip",
+     "fn": "value"
+    },
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 10886,
+     "backend": "cuda-hip",
+     "fn": "value"
+    },
+    {
+     "file": "engine/src/q4radeon/graft.cpp",
+     "line": 47,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:334",
+    "docs/AMD_HIP.md:335",
+    "docs/AMD_HIP.md:757",
+    "docs/AMD_HIP.md:759",
+    "docs/AMD_HIP.md:785",
+    "docs/AMD_HIP.md:796"
+   ],
+   "first_commit": "f34e4c6f6b",
+   "first_date": "2027-01-01",
+   "since": null,
+   "last_commit": "6b382d39b0",
+   "last_date": "2027-01-02",
+   "status": "opt-in",
+   "owner": "",
+   "note": "HIP RX 7900 XTX only: windows of 1 to 4 tokens of Qwen4-35B-A3B on the decode path of engine/src/q4radeon (amd/QWEN4.md)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4R_AHEAD",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4radeon/kit.cuh",
+     "line": 57,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:824"
+   ],
+   "first_commit": "e852b57164",
+   "first_date": "2027-01-02",
+   "since": null,
+   "last_commit": "e852b57164",
+   "last_date": "2027-01-02",
+   "status": "rollback",
+   "owner": "",
+   "note": "STRATA_Q4R=1: 0 launches every kernel after all those it waits for, as Linux always does",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4R_CHECK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 6780,
+     "backend": "cuda-hip",
+     "fn": "env_on"
+    },
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 7494,
+     "backend": "cuda-hip",
+     "fn": "env_on"
+    },
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 7504,
+     "backend": "cuda-hip",
+     "fn": "env_on"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:823"
+   ],
+   "first_commit": "f34e4c6f6b",
+   "first_date": "2027-01-01",
+   "since": null,
+   "last_commit": "ee751c7b3f",
+   "last_date": "2027-01-02",
+   "status": "research",
+   "owner": "",
+   "note": "STRATA_Q4R=1: every window once more through the engine's own graphs; the log says how far apart the logits are",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4R_GUESSES",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 7507,
+     "backend": "cuda-hip",
+     "fn": "env_on"
+    },
+    {
+     "file": "engine/src/q4radeon/graft.cpp",
+     "line": 53,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:823"
+   ],
+   "first_commit": "2b82fa2192",
+   "first_date": "2027-01-01",
+   "since": null,
+   "last_commit": "2a4801a7ec",
+   "last_date": "2027-01-02",
+   "status": "research",
+   "owner": "",
+   "note": "STRATA_Q4R=1: the engine draws and drafts, the card's guesses are only compared",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4R_LEAN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4radeon/graft.cpp",
+     "line": 118,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:786",
+    "docs/AMD_HIP.md:815"
+   ],
+   "first_commit": "3038898fc3",
+   "first_date": "2027-01-02",
+   "since": null,
+   "last_commit": "3038898fc3",
+   "last_date": "2027-01-02",
+   "status": "opt-in",
+   "owner": "",
+   "note": "STRATA_Q4R=1: the path of terminal/data/qwen4_dense_inputs.bin reads most of the dense matrices on 6 bits a weight instead of 8 (amd/qwen4_serve.py --lean)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4R_PRIORITY",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4radeon/graft.cpp",
+     "line": 66,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:777"
+   ],
+   "first_commit": "f49c133d93",
+   "first_date": "2027-01-02",
+   "since": null,
+   "last_commit": "f49c133d93",
+   "last_date": "2027-01-02",
+   "status": "rollback",
+   "owner": "",
+   "note": "STRATA_Q4R=1, Windows: 0 leaves the priority of the process as it is (default: just above normal)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4R_SIEVE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4radeon/graft.cpp",
+     "line": 59,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:822"
+   ],
+   "first_commit": "2a4801a7ec",
+   "first_date": "2027-01-02",
+   "since": null,
+   "last_commit": "2a4801a7ec",
+   "last_date": "2027-01-02",
+   "status": "rollback",
+   "owner": "",
+   "note": "STRATA_Q4R=1: 0 reads the whole head for every token instead of a 2-bit copy first",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4R_STATS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4radeon/graft.cpp",
+     "line": 73,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:822"
+   ],
+   "first_commit": "f34e4c6f6b",
+   "first_date": "2027-01-01",
+   "since": null,
+   "last_commit": "2b82fa2192",
+   "last_date": "2027-01-01",
+   "status": "research",
+   "owner": "",
+   "note": "STRATA_Q4R=1: the time of the steps of each width, in the log",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4R_TIMES",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4radeon/decoder.cu",
+     "line": 120,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e05feb251d",
+   "first_date": "2027-01-01",
+   "since": null,
+   "last_commit": "f0f8f2e99e",
+   "last_date": "2027-01-01",
+   "status": "research",
+   "owner": "",
+   "note": "STRATA_Q4R=1, build with -DSTRATA_Q4R_STAMPS=ON: where the timeline of a few steps goes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4R_TIMES_AT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4radeon/decoder.cu",
+     "line": 121,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4radeon/decoder.cu",
+     "line": 121,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e05feb251d",
+   "first_date": "2027-01-01",
+   "since": null,
+   "last_commit": "e05feb251d",
+   "last_date": "2027-01-01",
+   "status": "research",
+   "owner": "",
+   "note": "STRATA_Q4R_TIMES: the first of these steps",
    "retire_after": "",
    "retired_in": ""
   },

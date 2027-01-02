@@ -85,6 +85,11 @@ public:
     }
     /// At most this many drafts per round (below max_t - 1): a window longer than the MTP's comes from elsewhere.
     void set_max_drafts(int k) { max_drafts_ = k; }
+    int max_drafts() const { return std::min(max_drafts_, max_t_ - 1); }
+    /// STRATA_Q4R=1 (src/q4radeon): the card drafts by itself behind a window and already runs the next one on its guesses.  draft() asks `f` first, with the
+    /// window's first position and its last accepted row: how many guesses it put into `drafts` (each then counts as sure), or -1: none, draft() works as ever.
+    void set_ahead(std::function<int(int64_t p, int a, int32_t* drafts)> f) { ahead_ = std::move(f); }
+    int ahead_rows() const { return ahead_rows_; }   ///< the rows of the window that runs already, as the last draft() found it; 0: none
     /// STRATA_KQP_PARALLEL=1 lightweight sliding-ring slot MTP: allocate ONLY the slot's sliding-ring QsaState (~1.5 MiB)
     /// and borrow all execution buffers and head logits from the solo drafter's `draft_slots()` workspace.
     void set_kv_only_slot(bool on) { kv_only_slot_ = on; }
@@ -110,6 +115,7 @@ public:
     /// The drafter keeps the ownership: it outlives DFlash2 (the fallback), and the rows are never written after bind.
     struct DraftHeadView { const uint8_t* rows = nullptr; const int32_t* vocab_dev = nullptr; const std::vector<int32_t>* vocab_host = nullptr; int64_t n = 0; int type = -1; };
     bool draft_head_view(const NativeHead* head, const std::string& vocab_path, DraftHeadView& out) const;
+    bool draft_head_view(DraftHeadView& out) const { return draft_head_view(head_, vocab_file(), out); }
     /// STRATA_MTP_TOP2=1 (diagnostic): draft j's runner-up token in the last draft() (-1 = unknown)
     static bool top2_env();
     int32_t top2(int j) const { return j >= 0 && j < (int) top2_.size() ? top2_[(size_t) j] : -1; }
@@ -231,6 +237,8 @@ public:
     void set_ple_session(SessionState* s) { ple_ss_ = s; }
     SessionState* ple_session() const { return ple_ss_ ? ple_ss_ : ss_; }
     std::function<bool(int, float)> chain_rule_;
+    std::function<int(int64_t, int, int32_t*)> ahead_;
+    int ahead_rows_ = 0;
     bool coupled() const { return coupled_active_; }
     /// PROBABILISTIC DRAFT ACCEPTANCE (core/spec_prob.hpp, STRATA_SPEC_PROB=1): this request's drafts are SAMPLED from
     /// q and each draft j's distribution is in spec_q() + j * kSpecQStride (ids, -1 terminated; then float bits),

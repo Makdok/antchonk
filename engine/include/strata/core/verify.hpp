@@ -48,16 +48,19 @@
 #include <chrono>
 #include <functional>
 #include <map>
+#include <memory>
 #include <cstdint>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace strata::cuda_provider { struct WindowPlan; class DeviceProviders; class Provider; }
+namespace strata::q4r { class Graft; }
 
 namespace strata::core {
 
 class PeerExperts;
+class MtpDrafter;
 
 /// 0.1.43 (STRATA_ADAPT_OVERLAP): the adaptive tier's copies still landing while a decode window runs.  The window's
 /// residency tables are the baseline's (the swapped-in experts are resident from the window's first layer), but their
@@ -216,6 +219,11 @@ public:
         hist_len_ = history_len;
         if (next_) next_->set_history(history, history_len);
     }
+    /// Before each window, the same rows in the memory of the host: true when nobody has to copy them to set_history()'s buffer.  STRATA_Q4R=1: the card keeps
+    /// these tokens by itself from a window to the next, and a copy would fall in the middle of a step; run() makes it when the window goes another way.
+    bool takes_history(const int32_t* rows, int history_len);
+    /// For the next window, STRATA_Q4R=1 only: the conversation up to it. Where at least `passage` of its last tokens stand in it already, the guesses behind the window are what followed them there.
+    void knows_text(const int32_t* tokens, int64_t n, int passage) { q4r_text_ = tokens; q4r_text_n_ = n; q4r_passage_ = passage; }
     /// PROBABILISTIC DRAFT ACCEPTANCE (core/spec_prob.hpp, STRATA_SPEC_PROB=1): for the NEXT run() only, judge the
     /// window's first `n_q` drafts against the drafter's distributions `q` (host memory, n_q rows of kSpecQStride
     /// int32: ids, -1 terminated, then probabilities as float bits) with rejection sampling instead of exact match; the
@@ -540,7 +548,9 @@ public:
 
     /// Token t's residual after the last layer, (hc, n_embd) on the device, valid until the next `run`.
     const float* final_R(int t) const;
-    const float* final_R_all() const { return next_ ? next_->final_R_all() : R_; }
+    const float* final_R_all() const { q4r_R_read_ = true; return next_ ? next_->final_R_all() : R_; }
+    /// The drafter bound to these rows.  With STRATA_Q4R=1 it runs on the card right behind each window, and its draft() hands out what came of it.
+    void set_drafter(MtpDrafter* drafter);
     /// DFlash2 (before init): keep the tensor of these target layers for every row of each window in a device buffer,
     /// tap_dev() = [max_t][n_taps][n_embd] floats, valid until the next window.  `block_input`: each id names the block input of the layer
     /// after it (after the hyper-connection mix and per-stream norm, before attention: the RadixArk/Qwen4 tap) instead of the layer's own
@@ -641,6 +651,25 @@ private:
     const GreenPartition* green_ = nullptr;
     RemoteExpertOpt* remote_opt_ = nullptr;
     bool capture(int T, std::string& err);
+    /// run()'s end, from the head's logits on: the token mask, the request's sampling, the checks and the counters.
+    bool finish_window(int T, const int32_t* tokens, int64_t pos0, bool measure, PoolMultiFn pool, void* user, int hop, int32_t* out, std::string& err);
+    /// STRATA_Q4R=1 (RDNA3, Qwen4-35B-A3B): windows of 1 to 4 tokens on the decode path of src/q4radeon.  1: done, finish_window() is next;
+    /// 0: the graphs' window, the session is up to date; -1: failed.
+    /// said: takes_history()'s rows, or null.
+    int q4r_window(int T, const int32_t* tokens, int64_t pos0, bool elsewhere, const int32_t* said, std::string& err);
+    const int32_t* q4r_said_ = nullptr;    ///< takes_history(): for the next window
+    const int32_t* q4r_text_ = nullptr;    ///< knows_text(): for the next window
+    int64_t q4r_text_n_ = 0;
+    int q4r_passage_ = 0;
+    bool q4r_mine() const;                 ///< the last window ran there: commit() and drop_window() are its own
+    /// STRATA_Q4R_CHECK=1: every such window once more through the graphs, from the same state, and how far apart the logits are (stderr).
+    bool q4r_check(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
+    bool q4r_hold_ = false;                ///< the graphs' turn of a check
+    bool q4r_drew_ = false;                ///< the window just run has drawn its tokens on the card: nothing to sample
+    mutable bool q4r_R_read_ = false;      ///< somebody reads the final rows between two windows: without a drafter on the card, the next one is not launched ahead
+    MtpDrafter* drafter_ = nullptr;
+    std::shared_ptr<strata::q4r::Graft> q4r_;
+
     // batch windows (see init_slots)
     std::vector<SessionState*> slots_;
     bool batch_rec_ = false;               ///< record_window is capturing a batch window

@@ -18,6 +18,10 @@
 #include "strata/core/doorbell_res.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
+#if defined(STRATA_Q4RADEON)
+#include "../q4radeon/graft.hpp"
+#include "strata/core/mtp.hpp"
+#endif
 #include "strata/core/r9700_q4.hpp"
 #include "strata/core/kqp_parallel.hpp"
 #include "strata/core/r9700_q4_draft.hpp"
@@ -993,6 +997,7 @@ Verifier::~Verifier() {
     if (sh_cs_) cudaStreamSynchronize(sh_cs_);
     if (pcie_cs_) cudaStreamSynchronize(pcie_cs_);
     if (pc_cs_) cudaStreamSynchronize(pc_cs_);
+    q4r_.reset();   // while its stream is there
 #ifdef STRATA_WITH_LOOP
     if (bypass_loaded_) select_loop_bypass(false);
 #endif
@@ -2103,10 +2108,16 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     std::fprintf(stderr, "strata verify: window up to %d tokens, %.1f MiB of device buffers%s\n", max_t,
                  (double) count.used / 1048576.0,
                  all_resident_ ? " (100% VRAM resident: zero-doorbell graph)" : "");
+#if defined(STRATA_Q4RADEON)
+    if (strata::q4r::wanted()) {
+        if (q4r_ == nullptr) q4r_ = std::make_shared<strata::q4r::Graft>();
+        q4r_->prepare({wt, g, ss, hits_, head_, nullptr, R_, cs_, h_ple_, false, nullptr, nullptr, 0, nullptr, 0, false, max_t_});
+    }
+#endif
     return true;
 }
 
-const float* Verifier::final_R(int t) const { return R_ + (size_t) t * (size_t) (g_->hc * g_->n_embd); }
+const float* Verifier::final_R(int t) const { q4r_R_read_ = true; return R_ + (size_t) t * (size_t) (g_->hc * g_->n_embd); }
 
 bool Verifier::set_device_pcie_aliases(const uint64_t* host_aliases, int64_t count, std::string& err) {
 #if defined(STRATA_GPU_METAL)
@@ -6755,6 +6766,21 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (!pre && ss.shared_kv && !shared_kv_prepare_write(ss, pos0, T, (void*) cs_, err)) return false;
     if (!pre && pre_launch_ && !pre_launch_(cs_, err)) return false;   // (a prelaunched window's was served with the first stage's)
     if (!pre) refresh_ar();
+#ifndef STRATA_WITH_LOOP
+    const int hop = -1;
+#endif
+    const int32_t* const said = std::exchange(q4r_said_, nullptr);
+    const int own = q4r_window(T, tokens, pos0, pre || hop >= 0, said, err);
+    if (said != nullptr && hist_d_ != nullptr && own >= 0 && !q4r_drew_ &&   // somebody else reads them
+        cudaMemcpy(const_cast<int32_t*>(hist_d_), said, (size_t) T * (size_t) hist_len_ * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+        err = "verify: copying the penalty history failed";
+        return false;
+    }
+    if (own != 0) {
+        static const bool check = env_on("STRATA_Q4R_CHECK");
+        if (own > 0 && check) return q4r_check(T, tokens, pos0, pool, user, out, err);
+        return own > 0 && finish_window(T, tokens, pos0, measure, pool, user, hop, out, err);
+    }
     // Layer splits keep their existing STRATA_SELECT_LONG choice on every stage.
     sel_long_ = select_graph(pos0, T, true);
     if (!capture(T, err)) return false;
@@ -7239,6 +7265,18 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // and is always rejected; the residual is drawn from the masked distribution).  Host-side for now: D2H the
     // mask's rows, set the outside tokens to kMaskedLogit, H2D them back - the row-0 dance of mask=1 widened.
     // tmask_ holds tmask_rows_ rows of tmask_words_ words (the MKN layout); row t is words + t * n_words.
+    return finish_window(T, tokens, pos0, measure, pool, user, hop, out, err);
+}
+
+bool Verifier::finish_window(int T, const int32_t* tokens, int64_t pos0, bool measure, PoolMultiFn pool, void* user, int hop, int32_t* out,
+                             std::string& err) {
+    using namespace strata::kernels;
+    const OnDevice on_device(device_);
+#ifdef STRATA_WITH_LOOP
+    const LoopVisit* cvis = hop >= 0 ? &cyc_visits_[(size_t) cyc_visit_] : nullptr;
+#else
+    (void) hop;
+#endif
     const bool tmask_on = tmask_ != nullptr && head_logits_ != nullptr && n_vocab_ > 0;
     const int tmask_rows = tmask_on ? std::min(tmask_rows_ > 0 ? tmask_rows_ : 1, T) : 0;   // 2-arg call: 1 row
     if (tmask_on) {
@@ -7264,7 +7302,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
     }
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
-    if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
+    const bool drawn = std::exchange(q4r_drew_, false);   // on the card already, with the same arithmetic
+    if (!drawn && head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
         ensure_full_logits(T, false);
         ensure_head_logits(T, false);
         SamplerParams sp = sampling_;
@@ -7418,6 +7457,138 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     return true;
 }
 
+// ---- the windows of src/q4radeon (STRATA_Q4R=1) ----
+bool Verifier::q4r_mine() const {
+#if defined(STRATA_Q4RADEON)
+    return q4r_ != nullptr && q4r_->mine();
+#else
+    return false;
+#endif
+}
+
+void Verifier::set_drafter(MtpDrafter* drafter) {
+    drafter_ = drafter;
+#if defined(STRATA_Q4RADEON)
+    if (drafter != nullptr && strata::q4r::wanted())
+        drafter->set_ahead([this](int64_t p, int a, int32_t* drafts) { return q4r_mine() ? q4r_->guesses(p, a, drafts) : -1; });
+#endif
+}
+
+bool Verifier::takes_history(const int32_t* rows, int history_len) {
+#if defined(STRATA_Q4RADEON)
+    q4r_said_ = strata::q4r::wanted() && history_len <= strata::q4r::MOST_SAID ? rows : nullptr;
+#else
+    (void) rows; (void) history_len;
+#endif
+    return q4r_said_ != nullptr && q4r_mine();   // otherwise no step runs that a copy could disturb
+}
+
+int Verifier::q4r_window(int T, const int32_t* tokens, int64_t pos0, bool elsewhere, const int32_t* said, std::string& err) {
+#if defined(STRATA_Q4RADEON)
+    q4r_drew_ = false;
+    const int32_t* text = std::exchange(q4r_text_, nullptr);
+    if (q4r_text_n_ != pos0) text = nullptr;
+    if (!strata::q4r::wanted() || q4r_hold_) return 0;
+    if (q4r_ == nullptr) q4r_ = std::make_shared<strata::q4r::Graft>();
+    // one card, one conversation, every expert on the card, nothing that looks into the middle of a window
+    if (elsewhere || has_active_tree() || next_ != nullptr || lb_ != 0 || le_ != g_->n_layers || !ar_on() || !slots_.empty() || (tap_on_ && !env_on("STRATA_Q4R_CHECK")) ||
+        strata::kernels::cvec().loaded() || head_logits_ == nullptr || n_vocab_ <= 0)
+        return q4r_->leave(err) ? 0 : -1;
+    const Clock::time_point t0 = Clock::now();
+    int32_t picked[strata::kernels::kVerifyMaxT] = {};
+    // The card chooses by itself when the request asks for the largest logit or a draw with the sampler's own chain, behind the penalties: then the next step can start before this one ends.
+    // STRATA_Q4R_GUESSES=1: the sampler draws, as it does for the engine's own graphs, to compare.
+    // Not while a prompt is read (no head sampling): its tokens all stay, whatever the card would have chosen, and the drafter reads the streams behind each window.
+    static const bool forced = std::getenv("STRATA_FOLLOW") != nullptr || std::getenv("STRATA_FOLLOW_DIR") != nullptr;   // other tokens take the place of the chosen ones
+    const bool penalties = hist_d_ != nullptr;
+    const bool plain = head_sampling_ && !forced && (!penalties || said != nullptr) && sampling_.logit_bias == nullptr && tmask_ == nullptr && !env_on("STRATA_Q4R_CHECK");
+    const bool best = sampling_.greedy || sampling_.temperature <= 0.0f;
+    const bool raises = penalties && (sampling_.penalty_repeat < 1.0f || sampling_.penalty_freq < 0.0f || sampling_.penalty_present < 0.0f);   // the first look at the head would miss a token they favour
+    const bool draws = plain && !raises && (penalties || !best) && !sampling_.gumbel && !env_on("STRATA_SPEC_GUMBEL") && spec_q_ == nullptr && !spec_measure_ && !env_on("STRATA_Q4R_GUESSES");
+    const int did = q4r_->window({*wt_, *g_, *ss_, hits_, head_, drafter_, R_, cs_, h_ple_, plain && (draws || (best && !penalties)), draws ? &sampling_ : nullptr, text, q4r_passage_, penalties ? said : nullptr, hist_len_, q4r_R_read_, max_t_},
+                                 T, tokens, pos0, head_logits_, picked, err);
+    if (did <= 0) return did;
+    q4r_drew_ = draws;
+    for (int t = 0; t < T; ++t) {
+        ((volatile int32_t*) h_out_)[t] = picked[t] < 0 ? 0 : picked[t];
+        if (h_nf_ != nullptr)
+            for (int b = 0; b < strata::kernels::kNonfiniteBlocks; ++b) h_nf_[t * strata::kernels::kNonfiniteBlocks + b] = picked[t] < 0 ? 1u : 0u;
+        last_tokens_[t] = tokens[t];
+    }
+    last_t_ = T;
+    last_pos0_ = pos0;
+    staged_ = false;
+    commit_pending_ = false;
+    bp_state_.mark_materialized();   // the logits are there
+    ms_wait += ms_since(t0);
+    return 1;
+#else
+    (void) T; (void) tokens; (void) pos0; (void) elsewhere; (void) said; (void) err;
+    return 0;
+#endif
+}
+
+bool Verifier::q4r_check(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err) {
+#if defined(STRATA_Q4RADEON)
+    const size_t nr = (size_t) (g_->hc * g_->n_embd), nv = (size_t) n_vocab_;
+    std::vector<float> r[2], y[2];
+    auto keep = [&](int i) {
+        r[i].resize((size_t) T * nr); y[i].resize((size_t) T * nv);
+        return cudaMemcpy(r[i].data(), R_, r[i].size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+               cudaMemcpy(y[i].data(), head_logits_, y[i].size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+    };
+    bool ok = cudaStreamSynchronize(cs_) == cudaSuccess && keep(0);
+    q4r_->keep(0);
+    // with STRATA_TAP_FILE and STRATA_TAP_LAYERS: layer by layer too, the mean of the four streams after each
+    const size_t N = (size_t) g_->n_embd, HC = (size_t) g_->hc;
+    std::vector<float> after;   // [taps][T][n_embd]
+    for (size_t i = 0; ok && tap_on_ && i < tap_layers_.size(); ++i) {
+        std::vector<float> h((size_t) T * nr);
+        ok = q4r_->part({*wt_, *g_, *ss_, hits_, head_, nullptr, R_, cs_, h_ple_, false, nullptr, nullptr, 0, nullptr, 0, true, max_t_}, T, tokens, tap_layers_[i] + 1, err) &&
+             cudaMemcpy(h.data(), R_, h.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+        for (size_t t = 0; t < (size_t) T; ++t)
+            for (size_t j = 0; j < N; ++j) {
+                float s = 0;
+                for (size_t c = 0; c < HC; ++c) s += h[t * nr + c * N + j];
+                after.push_back(s / (float) HC);
+            }
+    }
+    if (!ok || !q4r_->leave(err)) { if (err.empty()) err = "verify: q4r check: the card"; return false; }
+    q4r_hold_ = true;
+    ok = run(T, tokens, pos0, pool, user, out, err);
+    q4r_hold_ = false;
+    if (ok) ensure_head_logits(T, true);   // they may have picked without writing them
+    if (!ok || !keep(1)) return false;
+    for (int t = 0; t < T && tap_on_; ++t) {
+        std::fprintf(stderr, "strata q4r-check: pos %lld T=%d row %d: apart after each tapped layer, in thousandths:", (long long) pos0 + t, T, t);
+        for (size_t i = 0; i < tap_layers_.size(); ++i) {
+            const float *a = after.data() + (i * (size_t) T + t) * N, *b = h_tap_ + ((size_t) t * tap_layers_.size() + i) * N;
+            double d = 0, n = 0;
+            for (size_t j = 0; j < N; ++j) { d += ((double) a[j] - b[j]) * ((double) a[j] - b[j]); n += (double) b[j] * b[j]; }
+            std::fprintf(stderr, " %d:%.2f", tap_layers_[i], 1000.0 * std::sqrt(d / (n > 0 ? n : 1)));
+        }
+        std::fprintf(stderr, "\n");
+    }
+    for (int t = 0; t < T; ++t) {
+        double dr = 0, rr = 0, dy = 0, worst = 0;
+        size_t top[2] = {0, 0};
+        for (size_t i = 0; i < nr; ++i) { const double a = r[0][t * nr + i], b = r[1][t * nr + i]; dr += (a - b) * (a - b); rr += b * b; }
+        for (size_t i = 0; i < nv; ++i) {
+            const double d = (double) y[0][t * nv + i] - (double) y[1][t * nv + i];
+            dy += d * d; worst = std::max(worst, std::fabs(d));
+            for (int k = 0; k < 2; ++k) if (y[k][t * nv + i] > y[k][t * nv + top[k]]) top[k] = i;
+        }
+        const float* b = y[1].data() + t * nv;
+        std::fprintf(stderr, "strata q4r-check: pos %lld T=%d row %d: streams %.2e apart, logits rms %.2e max %.2e, best %zu / %zu%s (%.3f above the other's)\n", (long long) pos0 + t, T, t,
+                     std::sqrt(dr / (rr > 0 ? rr : 1)), std::sqrt(dy / (double) nv), worst, top[0], top[1], top[0] == top[1] ? "" : " DIFFERENT", (double) (b[top[1]] - b[top[0]]));
+    }
+    return true;
+#else
+    (void) T; (void) tokens; (void) pos0; (void) pool; (void) user; (void) out; (void) err;
+    return false;
+#endif
+}
+
 bool Verifier::megakernel_stall_take() {
     if (h_mk_stall_ == nullptr) return false;
     const unsigned w = *(volatile unsigned*) h_mk_stall_;
@@ -7567,6 +7738,15 @@ void Verifier::ensure_head_logits(int T, bool sync) const {
     (void) T;
     (void) sync;
 #else
+#if defined(STRATA_Q4RADEON)
+    if (q4r_mine() && head_logits_ != nullptr) {
+        const OnDevice on_device(device_);
+        std::string e;
+        if (!q4r_->logits_here(head_logits_, e)) std::fprintf(stderr, "strata verify: %s\n", e.c_str());
+        if (sync) (void) cudaStreamSynchronize(cs_);
+        return;
+    }
+#endif
     if (!bp_state_.needs_materialize() || T < 1 ||
         head_ == nullptr || !head_->loaded() || head_mixed_ == nullptr || head_logits_ == nullptr)
         return;
@@ -7988,12 +8168,17 @@ bool Verifier::commit(int n_keep, std::string& err) {
 #endif
     const OnDevice on_device(device_);
     if (n_keep < 1 || n_keep > last_t_) { err = "verify: commit count out of range"; return false; }
-    if (!capture_commit(err)) return false;
+    const bool q4r = q4r_mine();
+    if (!q4r && !capture_commit(err)) return false;
     const Clock::time_point t0 = Clock::now();
     h_commit_[0] = n_keep;
     h_commit_[1] = n_keep - 1;
     for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
-    if (last_t_ == 1 && !always_publish_ && one_token_self_commit() && !STRATA_QFUSE_BLOCKS_SELF_COMMIT()) {
+    if (q4r) {
+#if defined(STRATA_Q4RADEON)
+        q4r_->keep(n_keep);   // written by the next window, or by wait_commit
+#endif
+    } else if (last_t_ == 1 && !always_publish_ && one_token_self_commit() && !STRATA_QFUSE_BLOCKS_SELF_COMMIT()) {
         // a one-token window has advanced the state itself (record_window): no commit graph. (Not with STRATA_QFUSE: its windows
         // do not self-commit, see `self_commit` there - skipping the commit here left the GDN state and the indexer tail one token behind.)
     } else {
@@ -8059,6 +8244,9 @@ bool Verifier::commit_deferred() const {
     return false;   // the Metal window keeps its own bookkeeping: never dropped
 #else
     if (last_t_ < 1) return false;
+#if defined(STRATA_Q4RADEON)
+    if (q4r_mine()) return true;
+#endif
     const bool self = last_batch_
         ? batch_self_commits(last_rows_, last_t_)
         : (last_t_ == 1 && !always_publish_ && one_token_self_commit() && !STRATA_QFUSE_BLOCKS_SELF_COMMIT());   // as commit() above
@@ -8073,6 +8261,9 @@ bool Verifier::drop_window(std::string& err) {
 #else
     using namespace strata::kernels;
     const OnDevice on_device(device_);
+#if defined(STRATA_Q4RADEON)
+    if (q4r_mine()) { q4r_->keep(0); return true; }
+#endif
     SessionState& ss = *ss_;
     const ModelGeometry& g = *g_;
     const QsaShapes s = shapes_of(g);
@@ -8099,6 +8290,14 @@ bool Verifier::wait_commit(std::string& err) {
 #if defined(STRATA_GPU_METAL)
     (void) err;
     return true;
+#endif
+#if defined(STRATA_Q4RADEON)
+    if (q4r_ != nullptr && q4r_->live()) {
+        const OnDevice on_device(device_);
+        if (!q4r_->leave(err)) return false;
+        const cudaError_t se = cudaStreamSynchronize(cs_);
+        if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
+    }
 #endif
     if (commit_pending_) {
         const OnDevice on_device(device_);

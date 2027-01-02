@@ -5,6 +5,7 @@ name: AMD release
 # There is no card on the runner, so the zip is tried on a real one before it is published:
 #   tag v0.4-amd-rc1   builds the zip and puts it in a pre-release
 #   tag v0.4-amd       on the same commit: publishes that very zip, and removes the pre-releases
+# A tag with qwen4 in it (v0.5-qwen4-amd-rc1, then v0.5-qwen4-amd) does the same for Qwen4-35B-A3B.
 
 on:
   push:
@@ -20,6 +21,7 @@ env:
   GH_TOKEN: ${{ github.token }}
   GH_REPO: ${{ github.repository }}
   TAG: ${{ github.ref_name }}
+  MODEL: ${{ contains(github.ref_name, 'qwen4') && 'qwen4' || 'nano' }}
 
 jobs:
   build:
@@ -50,14 +52,14 @@ jobs:
           ls "$(cygpath -u "$ROCM")/bin/clang++.exe"
       - name: Build
         run: |
-          powershell -NoProfile -ExecutionPolicy Bypass -File amd/build.ps1 -Rocm "$ROCM" -Jobs 4 2>&1 | tee build.log ||
+          powershell -NoProfile -ExecutionPolicy Bypass -File amd/build.ps1 -Model "$MODEL" -Rocm "$ROCM" -Jobs 4 2>&1 | tee build.log ||
             { echo "::error::$(tail -40 build.log | tr -d '\r' | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"; exit 1; }
       - name: No llama.cpp kernels in the program
-        run: python tools/check_no_mmq.py build-amd/strata-nemochonk.exe
+        run: python tools/check_no_mmq.py ${{ env.MODEL == 'qwen4' && 'build-amd-qwen4/strata.exe' || 'build-amd/strata-nemochonk.exe' }}
       - name: Pack
         run: |
           v=${TAG#v}
-          powershell -NoProfile -ExecutionPolicy Bypass -File amd/package.ps1 -Version "${v%%-amd*}" -Rocm "$ROCM" 2>&1 | tee pack.log || { echo "::error::$(tail -1 pack.log)"; exit 1; }
+          powershell -NoProfile -ExecutionPolicy Bypass -File amd/package.ps1 -Version "${v%%-amd*}" -Model "$MODEL" -Rocm "$ROCM" 2>&1 | tee pack.log || { echo "::error::$(tail -1 pack.log)"; exit 1; }
           echo "::notice::$(tail -1 pack.log)"
       - name: Sign where it comes from
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
@@ -90,6 +92,6 @@ jobs:
           # built by this recipe, on a machine of GitHub, from this commit
           gh attestation verify dist/*.zip --repo "$GH_REPO" --signer-workflow "$GH_REPO/.github/workflows/amd-release.yml" --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
           v=${TAG#v}
-          gh release create "$TAG" dist/*.zip dist/*.zip.sha256 --verify-tag --latest=false --title "antchonk ${v%%-amd*} for the RX 7900 XTX (Windows)" --notes-file amd/RELEASE.md
+          gh release create "$TAG" dist/*.zip dist/*.zip.sha256 --verify-tag --latest=false --title "antchonk ${v%%-amd*} for the RX 7900 XTX (Windows)" --notes-file "amd/$([ "$MODEL" = qwen4 ] && echo QWEN4-)RELEASE.md"
           echo "::notice::SHA-256 $(cat dist/*.sha256)"
           for t in $rcs; do gh release delete "$t" --yes --cleanup-tag; done
