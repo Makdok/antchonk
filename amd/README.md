@@ -208,7 +208,17 @@ HumanEval with both parts: 157 and 160 of 164. That test was not run again with 
 ## How it was checked
 
 - **Each kernel alone**, on the card: 65 cases, compared with the kernels of Strata or with a sum in double precision. All good under Windows (HIP SDK 7.2) and under Linux (ROCm 7.2.4).
-- **The whole model**, on 16,384 tokens of text: the average gap (KL) with Strata's kernels is 0.00126, and the first choice is the same for 99.15 % of the tokens. Strata compared with itself, with the same sums done in another order, gives 0.00125 and 99.05 %: the gap is that of rounding.
+- **The whole model**, on 16,384 tokens of text, compared with Strata's kernels. Next to it, Strata's kernels compared with themselves, with the same sums done in another order: that is what rounding alone changes.
+
+  | | this version | Strata itself |
+  |---|---:|---:|
+  | average gap (KL) | 0.00126 | 0.00125 |
+  | same first choice | 99.15 % | 99.05 % |
+  | tokens with another first choice | 139 | 156 |
+  | lead of the first choice over the second at those tokens, in logits: median | 0.064 | 0.060 |
+  | the same, largest | 0.71 | 0.80 |
+
+  Over the whole text, the median of that lead is 7.1. None of the 14,195 tokens where it is above 1 changed its first choice, in either column: where the choice differs, two words were almost tied.
 - **With and without the drafter**: the same text, word for word, 32 times out of 32, at temperature 0 and at temperature 1 with the same seed (`NCX_READ_CPU=0`).
 - **Three sentences hidden in a long text**, to quote exactly: found 5 times out of 5, at 23,000, 70,000 and 460,000 tokens.
 - **Ten minutes of mixed requests** through the server, 5 to 40,000 tokens, three conversations in turn, readers who leave in the middle: 82 requests, 2.7 million tokens read, no error.
