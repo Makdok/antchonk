@@ -6742,7 +6742,8 @@ static int ncx_vmmtest() {
 #include "ncx_r3_test.inc"
 
 #if defined(STRATA_USE_HIP)
-// Writing speed on a discrete RDNA3 card with 22 GB or more (RX 7900 XTX) and an IQ* GGUF: the switches measured best there. Smaller cards and other files keep Strata's settings.
+// Writing speed on a discrete RDNA3 card with 20 GB or more and an IQ* GGUF: the switches measured best on an RX 7900 XTX, with all of its memory and with the 18 GiB that an
+// RX 7900 XT would give the engine. Smaller cards and other files keep Strata's settings.
 // A variable the user has set wins; NCX_R3_DECODE=0 = none of this.
 static void r3_decode_defaults(int argc, char** argv) {
     if (!ncx::r3_env("NCX_R3_DECODE")) return;
@@ -6753,7 +6754,7 @@ static void r3_decode_defaults(int argc, char** argv) {
         cpu_flag = cpu_flag || a == "--cpu-experts";
     }
     ncx::ArchInfo ai;
-    if (!gguf || !ncx::detect_arch(0, ai) || ai.cls != ncx::ArchClass::RDNA3 || ai.integrated || (double)ai.vram_bytes < 22.0 * 1073741824.0) return;
+    if (!gguf || !ncx::detect_arch(0, ai) || ai.cls != ncx::ArchClass::RDNA3 || ai.integrated || (double)ai.vram_bytes < 19.0 * 1073741824.0) return;
     auto def = [](const char* name, const char* value) {
         if (std::getenv(name)) return;
 #if defined(_WIN32)

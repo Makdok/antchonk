@@ -13,7 +13,7 @@ antchonk is an unofficial fork of [Strata](https://github.com/Niko1221/Strata) 0
 | You have | Go to | Tried on |
 |---|---|---|
 | NVIDIA RTX 30, 40 or 50 with 8 GB or more, 32 GB of RAM, Windows | **[rtx/](../rtx/README.md)** | an RTX 5060 8 GB, and by users an [RTX 3070 8 GB](https://github.com/Makdok/antchonk/issues/7), an [RTX 5070 12 GB](https://github.com/Makdok/antchonk/issues/1), an [RTX 5070 Ti 16 GB](https://github.com/Makdok/antchonk/issues/6) and a [laptop RTX 5070 Ti 12 GB](https://github.com/Makdok/antchonk/issues/5) |
-| AMD RX 7900 XTX, 48 GB of RAM or more, Windows or Linux | **[amd/](../amd/README.md)** | an RX 7900 XTX 24 GB, under Windows. Under Linux, version 0.3 [by a user](https://github.com/Makdok/antchonk/pull/2); [the new one waits for a tester](../amd/README.md#limits) |
+| AMD RX 7900 XTX, 32 GB of RAM or more (48 for the full speed), Windows or Linux | **[amd/](../amd/README.md)** | an RX 7900 XTX 24 GB, under Windows. Under Linux, version 0.3 [by a user](https://github.com/Makdok/antchonk/pull/2); [the new one waits for a tester](../amd/README.md#limits) |
 | AMD RX 5600 XT 6 GB (Navi 10 / RDNA1), Linux | **[navi10/](../navi10/README.md)** | an RX 5600 XT 6 GB (`gfx1010`), 32 GB of RAM, [by a user](https://github.com/Makdok/antchonk/pull/4) |
 | another card, another system or another model | [Strata](https://github.com/Niko1221/Strata) or [llama.cpp](https://github.com/ggml-org/llama.cpp) | |
 
@@ -43,7 +43,7 @@ Each folder has a test that ends with a short report. [Paste yours in an issue](
 
 RTX 5060 8 GB, Ryzen 7 5700X, 32 GB of DDR4-3200, Windows 11, 24 December 2026, through each program's server with [bench.py](../rtx/bench.py). llama.cpp ran with the best of the ten settings I tried, without its MTP drafts, which made it slower here. [All the runs](../rtx/HOW-IT-WORKS.md#8-speed)
 
-With the smallest file of ISTA-DASLab, against Strata 0.2.44, the latest version of the engine this fork is made from:
+With the smallest file of ISTA-DASLab, against Strata 0.2.44, the engine this fork is made from, in its latest version that day:
 
 | Same PC, same file (`IQ2_XXS`), same prompts | Strata 0.2.44 | this fork |
 |---|---:|---:|
@@ -92,7 +92,7 @@ With 32 GB of RAM, the model takes almost all of it: close the browser and the g
 
 RX 7900 XTX 24 GB, 6-core desktop processor, 64 GB of DDR4, Windows 11, night of 1 to 2 January 2027, each program through its own server with the best settings I found. The more a text looks like what the model has just read, the more words it guesses ahead: a file to rewrite is the best case, a story the worst. [All the figures, what changed, how to start it](../amd/README.md)
 
-Under Windows, take [the ready-made zip](https://github.com/Makdok/antchonk/releases/tag/v0.4-amd), which GitHub builds from this code, or [build it yourself](../amd/README.md#1-get-the-engine). Under Linux, build it: one command. **You have this card and Linux?** It builds there, passes its self-test and writes the same text as under Windows, which I checked through WSL. Its speed on a real Linux PC is not known yet. [One command](../amd/README.md#2-check-the-card) measures it, and your report would be the first.
+Under Windows, take [the ready-made zip](https://github.com/Makdok/antchonk/releases/tag/v0.4-amd), which GitHub builds from this code, or [build it yourself](../amd/README.md#1-get-the-engine): same code, same speed. Under Linux, build it: one command. **You have this card and Linux?** It builds there, passes its self-test and writes the same text as under Windows, which I checked through WSL. Its speed on a real Linux PC is not known yet. [One command](../amd/README.md#2-check-the-card) measures it, and your report would be the first.
 
 On an RX 5600 XT 6 GB (`gfx1010`, Linux) with Contour C2-Lite (28 GB, `--ctx 262144 --kv q8_0 --spec 1 --dmtp5 gguf`), the opt-in `-DNCX_HIP_C2=ON` build reaches 286–329 tok/s reading 4K–18K prompts and 50–55 tok/s writing through the server (47.4 tok/s raw decode without the drafter, 2.5× faster prefill than the generic HIP fallback). [Details and how to build it](../navi10/README.md)
 
@@ -112,6 +112,6 @@ The code was written with Claude (Anthropic). Each kernel was compared with a re
 - [toreanjoel](https://github.com/toreanjoel), who ran the AMD engine on a real card for the first time and wrote the first kernels that made it write faster.
 - gingertonik and LeandrosCatania ([#10480](https://github.com/Niko1221/Strata/issues/10480)) and brandostrong ([#10579](https://github.com/Niko1221/Strata/pull/10579)), who first showed that Strata's server can read long prompts in wide passes. The code here is another one, the idea is theirs.
 - [ISTA-DASLab](https://huggingface.co/ISTA-DASLab) and [nivhypyr](https://huggingface.co/nivhypyr) for the model files, and [Mistral AI](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) for the model.
-- [llama.cpp](https://github.com/ggml-org/llama.cpp), the reference for every check. None of its code is in the engine paths added here.
+- [llama.cpp](https://github.com/ggml-org/llama.cpp), the reference for the checks of the NVIDIA part. None of its code is in the engine paths added here.
 
 MIT licence, like Strata. The weights are not here and have their own licences. Not affiliated with Strata, Mistral, ISTA-DASLab, NVIDIA or AMD.

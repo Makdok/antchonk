@@ -77,15 +77,18 @@ def main():
     p.add_argument("--ram-gib", type=float, help="RAM for the experts (default: as serve.py)")
     a = p.parse_args()
     exe = a.exe.resolve()
+    if a.model:
+        a.model, drafter = serve.two_files(a.model, a.drafter)
     env = serve.engine_env(exe)
-    if a.model and not a.model.is_file():
-        sys.exit(f"No file at {a.model}")
-    drafter = a.drafter or (a.model and a.model.resolve().with_name(serve.DRAFTER))
     OUT.mkdir()
 
     print("[1] kernels, no model", flush=True)
     with open(OUT / "kernels.txt", "w", encoding="utf-8") as out, open(OUT / "kernels.err", "wb") as err:
-        with subprocess.Popen([str(exe), "hiptest", "--exact", "--json", str(OUT / "kernels.json")], env=env, stdout=subprocess.PIPE, stderr=err, text=True, encoding="utf-8", errors="replace") as test:
+        try:
+            test = subprocess.Popen([str(exe), "hiptest", "--exact", "--json", str(OUT / "kernels.json")], env=env, stdout=subprocess.PIPE, stderr=err, text=True, encoding="utf-8", errors="replace")
+        except OSError as e:
+            sys.exit(f"The engine did not start: {e}. Smart App Control or an antivirus may have refused it.")
+        with test:
             for line in test.stdout:
                 print(line, end="", flush=True)
                 out.write(line)
@@ -101,11 +104,11 @@ def main():
         print(f"\nReport: {OUT / 'report.txt'}. With the model file as argument, the speeds are measured too.")
         return
 
-    vram = serve.vram_limit() if a.vram_gib is None else a.vram_gib
+    vram = serve.vram_limit(env) if a.vram_gib is None else a.vram_gib
     ram = serve.ram_limit() if a.ram_gib is None else a.ram_gib
     options = ["--vram-gib", f"{vram:.1f}", "--ram-gib", f"{ram:.1f}"]
     if serve.WINDOWS:
-        env["NCX_PAGEABLE_RAM_GIB"] = "0"          # as serve.py
+        env["NCX_RAM_TOTAL_GIB"] = f"{ram:.1f}"          # as serve.py
     env |= {"NCX_OVERLAP": "1", "NCX_SH_EARLY": "1"}          # for Strata's kernels: what rdna3-moe-tuning sets. The new ones set them, and others, by themselves
 
     def engine(name, r3, command, *words, **switches):
@@ -136,7 +139,7 @@ def main():
         # NCX_READ_CPU=0: short prompts are read by the card alone, so that a text can be written twice and compared
         out, log, code = engine(name, 1, "spec2", "--dmtp5", str(drafter), "--gen", str(a.gen), *draw, NCX_READ_CPU="0", **switches)
         found = re.findall(r"^SPEC2 (short|long) .*\| spec [^(]*\(([\d.]+) t/s\).*identical ([A-Z]+)", out, re.M)
-        say(f"{label}: " + ", ".join(f"{prompt} prompt {rate} (same text: {same})" for prompt, rate, same in found))
+        say(f"{label}: " + ("the drafter was not loaded" if "drafter failed to load" in log else ", ".join(f"{prompt} prompt {rate} (same text: {same})" for prompt, rate, same in found)))
         if code:
             say(f"  {stopped(code, log)}")
         return not code
@@ -148,7 +151,7 @@ def main():
     say(f"model:   {a.model.name}, {a.model.stat().st_size} bytes, options: {' '.join(options)}")
     say(f"{'tokens per second':24}" + "".join(f"{f'read {n}':>13}" for n in READS) + f"{'one by one*':>13}")
     speed("new kernels, 1", "new-1", 1)
-    speed("Strata's kernels", "old-1", 0)
+    speed("Strata 0.2.40's kernels", "old-1", 0)
     speed("new kernels, 2", "new-2", 1)
     say("* written one token at a time, without the drafter")
     if drafter.is_file():

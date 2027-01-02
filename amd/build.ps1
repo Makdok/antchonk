@@ -35,7 +35,7 @@ foreach ($l in (& $env:ComSpec /d /s /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`"
     if ($l -match '^([^=]+)=(.*)$') { Set-Item -LiteralPath "Env:$($Matches[1])" -Value $Matches[2] }
 }
 $bundled = "$vs\Common7\IDE\CommonExtensions\Microsoft\CMake"
-$env:PATH = "$env:PATH;$bundled\CMake\bin;$bundled\Ninja"
+$env:PATH = "$bundled\CMake\bin;$bundled\Ninja;$env:PATH"
 $env:HIP_PLATFORM = 'amd'; $env:HIP_PATH = $short; $env:ROCM_PATH = $short
 foreach ($t in 'cmake', 'ninja') { if (-not (Get-Command $t -ErrorAction SilentlyContinue)) { Stop-Build "$t was not found (Visual Studio installer: `"Desktop development with C++`")." } }
 

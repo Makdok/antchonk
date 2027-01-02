@@ -130,6 +130,9 @@ target_include_directories(ncx PRIVATE ${_ncx_dir})
 target_link_libraries(ncx PRIVATE nemochonk_core ncx_zstd)
 if(WIN32)
   target_link_libraries(ncx PRIVATE ws2_32)
+  # File names in UTF-8, as the other engines: without this, a folder whose name has letters the code page of the PC lacks cannot be opened
+  target_link_options(ncx PRIVATE "LINKER:/MANIFEST:EMBED" "LINKER:/MANIFESTINPUT:${_engine_root}/cmake/strata-utf8.manifest")
+  set_property(TARGET ncx APPEND PROPERTY LINK_DEPENDS "${_engine_root}/cmake/strata-utf8.manifest")
 endif()
 
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/nc_lbench.cu PROPERTIES LANGUAGE HIP)

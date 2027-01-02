@@ -18,7 +18,7 @@ How to get, check, start and stop it, under Windows or Linux. The card holds abo
 | 12,000 tokens | 8.1 | 4.4 | 3.2 | **2.0** |
 | 32,000 tokens | 27 | 12 | 8.5 | **5.4** |
 
-RX 7900 XTX 24 GB, 6-core desktop processor, 64 GB of DDR4, PCIe 4.0 x16, Windows 11, night of 1 to 2 January 2027. Same PC, same model file (`IQ3_S`), same requests, one program at a time, through its own server, with the best settings I found for it. Two figures: temperature 0 and temperature 1, not always in that order. Each one is the median of three takes, or one take of 600 tokens for each new text. The rewritten file came out exact every time.
+RX 7900 XTX 24 GB, 6-core desktop processor, 64 GB of DDR4, PCIe 4.0 x16, Windows 11, night of 1 to 2 January 2027. Same PC, same model file (`IQ3_S`), same requests, one program at a time, through its own server, with the best settings I found for it. Where there are two figures, one is at temperature 0 and the other at temperature 1, the lower one first. Each one is the median of three takes, or one take of 600 tokens for each new text. The rewritten file came out exact every time.
 
 - **The more a text looks like what the model has just read, the more words it guesses ahead.** A file to rewrite is the best case. A new text gives about half of that.
 - The engine alone reads 32,768 tokens at 6,450 tokens per second, and 500,000 tokens in 97 seconds (233 with version 0.3.1).
@@ -27,8 +27,8 @@ RX 7900 XTX 24 GB, 6-core desktop processor, 64 GB of DDR4, PCIe 4.0 x16, Window
 
 ## You need
 
-- **An RX 7900 XTX 24 GB.** The kernels are written for RDNA3 (`gfx11`) and sized for a card of 22 GB or more.
-- **48 GB of RAM or more.** All the speeds here are with 64 GB. With less, part of the experts stays on the SSD and the model writes slower.
+- **An RX 7900 XTX 24 GB.** The kernels are written for RDNA3 (`gfx11`) and sized for this card.
+- **48 GB of RAM for the full speed, 32 GB at least.** The tables above are with 64 GB. With 48 GB, the model writes as fast. With 32 GB and everything else closed, it writes about 40 % slower, 157 to 207 tokens per second: part of the experts is then read from the SSD, which has to be an NVMe one. I tried both on the same PC, under Windows, with the rest of its RAM locked by another program.
 - **Windows 11**, or **Linux** with ROCm 7.2 or newer.
 - 42 GB of free disk space, on an SSD.
 - Two files, next to each other:
@@ -39,17 +39,20 @@ RX 7900 XTX 24 GB, 6-core desktop processor, 64 GB of DDR4, PCIe 4.0 x16, Window
 
 Two ways, same code: a ready-made zip for Windows, or a build of your own, for Windows or Linux.
 
-**The zip, for Windows.** [Take it from the release](https://github.com/Makdok/antchonk/releases/tag/v0.4-amd), 54 MB, and unpack it. It needs a recent AMD driver (tried with Adrenalin 26.12.1) and [Python](https://www.python.org/downloads/) 3.10 or newer. No SDK, no compiler.
+**The zip, for Windows.** [Take it from the release](https://github.com/Makdok/antchonk/releases/tag/v0.4-amd), 54 MB, and unpack it in a folder of yours with a short path, `C:\antchonk` for instance, not in Program Files or OneDrive. It needs a recent AMD driver (tried with Adrenalin 26.12.1) and [Python](https://www.python.org/downloads/) 3.10 to 3.15 (if its installer has a box "Add python.exe to PATH", tick it). No SDK, no compiler.
 
-GitHub makes it from the public code, not me: here are [the recipe](../.github/workflows/amd-release.yml) and [its runs](https://github.com/Makdok/antchonk/actions/workflows/amd-release.yml). [GitHub's command-line tool](https://cli.github.com) tells you whether the zip you have really comes from there:
+GitHub makes it from the public code, not me: here are [the recipe](https://github.com/Makdok/antchonk/blob/main/.github/workflows/amd-release.yml) and [its runs](https://github.com/Makdok/antchonk/actions/workflows/amd-release.yml). Two ways to make sure that the zip you have comes from there:
+
+- without an account: `Get-FileHash antchonk-0.4-win64-rx7900xtx.zip` in PowerShell must give the SHA-256 that the run `v0.4-amd` shows;
+- with an account, [GitHub's command-line tool](https://cli.github.com) checks GitHub's signature, after `gh auth login`:
 
 ```powershell
 gh attestation verify antchonk-0.4-win64-rx7900xtx.zip --repo Makdok/antchonk
 ```
 
-The program is not signed, so Windows or an antivirus may ask about it. Smart App Control, on some Windows 11 PCs, refuses it.
+The program itself has no Windows signature, so Windows or an antivirus may ask about it. Smart App Control, on some Windows 11 PCs, can block every program without one, a build of your own included.
 
-**Your own build, for Windows.** If you would rather not run a program that was built elsewhere. It downloads nothing, installs nothing, and takes a few minutes. Install [AMD's HIP SDK 7.2](https://www.amd.com/en/developer/resources/rocm-hub/hip-sdk.html), Visual Studio 2022 or its Build Tools with "Desktop development with C++", and Python 3.10 or newer. Then, in PowerShell:
+**Your own build, for Windows.** If you would rather not run a program that was built elsewhere. It downloads nothing, installs nothing, and takes a few minutes. Install [AMD's HIP SDK 7.2](https://www.amd.com/en/developer/resources/rocm-hub/hip-sdk.html), Visual Studio 2022 or its Build Tools with "Desktop development with C++", and Python 3.10 to 3.15. Then, in PowerShell:
 
 ```powershell
 git clone --depth 1 -b main https://github.com/Makdok/antchonk
@@ -57,7 +60,7 @@ cd antchonk
 powershell -ExecutionPolicy Bypass -File amd\build.ps1
 ```
 
-**Your own build, for Linux.** Install [ROCm](https://rocm.docs.amd.com/projects/install-on-linux/en/latest/) 7.2 or newer, cmake 3.24 or newer, ninja and Python 3.10 or newer. Of ROCm, `hip-dev`, `hipblas-dev`, `rocm-llvm` and `rocm-device-libs` are enough. Then:
+**Your own build, for Linux.** Install [ROCm](https://rocm.docs.amd.com/projects/install-on-linux/en/latest/) 7.2 or newer, cmake 3.24 or newer, ninja and Python 3.10 to 3.15 (under Ubuntu: `ninja-build` and `python3-venv`). Of ROCm, `hip-dev`, `hipblas-dev`, `rocm-llvm` and `rocm-device-libs` are enough. If it is not in `/opt/rocm`, give its place in `ROCM_PATH`. Your user must be in the groups `render` and `video`. Then:
 
 ```sh
 git clone --depth 1 -b main https://github.com/Makdok/antchonk
@@ -77,7 +80,7 @@ python amd\test.py
 python3 amd/test.py
 ```
 
-It must say `ALL GOOD`. If it says `ERROR`, stop there: the report names the kernel, and that alone is worth [sending back](../../../issues/new/choose).
+It must say `ALL GOOD`. If it says `ERROR`, stop there: the report names the kernel, and that alone is worth [sending back](https://github.com/Makdok/antchonk/issues/new/choose).
 
 With the model file after it, `python amd\test.py C:\path\to\model.gguf` also measures the speeds and compares the texts, about 10 minutes more, and ends with a short report to paste. Stop the server first: the test needs the whole card.
 
@@ -87,12 +90,12 @@ What it said on the card of this page:
 kernels: VERDICT: ALL GOOD. 65 cases passed.
 
 tokens per second           read 4096   read 32768  one by one*
-new kernels, 1                 5827.9       6479.7       163.45
-Strata's kernels               1940.8       1930.5        59.53
-new kernels, 2                 5883.4       6470.6       163.01
+new kernels, 1                 5894.5       6486.6       162.86
+Strata 0.2.40's kernels        1926.9       1916.5        63.42
+new kernels, 2                 5872.2       6473.2       163.39
 * written one token at a time, without the drafter
-with the drafter, temperature 0: short prompt 291.8 (same text: YES), long prompt 276.5 (same text: YES)
-with the drafter, temperature 1: short prompt 235.2 (same text: YES), long prompt 277.3 (same text: YES)
+with the drafter, temperature 0: short prompt 292.2 (same text: YES), long prompt 263.5 (same text: YES)
+with the drafter, temperature 1: short prompt 234.7 (same text: YES), long prompt 283.5 (same text: YES)
 text:    64 of the first 64 tokens in a row are the same with both
 ```
 
@@ -102,14 +105,14 @@ Once, the Python packages of the server, in a folder of their own. Under Windows
 
 ```powershell
 python -m venv amd\.venv
-amd\.venv\Scripts\python.exe -m pip install -r terminal\requirements.txt
+amd\.venv\Scripts\python.exe -m pip install -r amd\requirements.txt
 ```
 
 Under Linux:
 
 ```sh
 python3 -m venv amd/.venv
-amd/.venv/bin/pip install -r terminal/requirements.txt
+amd/.venv/bin/pip install -r amd/requirements.txt
 ```
 
 Then close the games and the other models, and start it. Under Windows:
@@ -138,25 +141,27 @@ Only this computer can reach it. One request at a time: the others wait.
 |---|---|
 | `--effort low`, `high` or `max` | how long the model thinks; its own default is `high` |
 | `--ctx 131072` | another context. The default, 524288, is the largest: its memory is taken from the experts as the conversation grows, so a large context costs nothing to a short conversation |
-| `--vram-gib N` | memory of the card for the engine. Without it: what the other programs leave, 2 GiB less than the card has at most |
-| `--ram-gib N` | RAM for the experts. 33.5 holds all of them |
+| `--drafter FILE` | the drafter, when it is not next to the model |
+| `--vram-gib N` | GiB of the card that the engine may take. Without it: what the other programs leave, and never the last 2 |
+| `--ram-gib N` | GiB of RAM for the experts: 33.5 holds all of them. Without it, under Windows: all of them when 45 GiB are free, otherwise 8 less than what is free, and 28 at most |
 | `--port 8100` | another port |
-| `--set NCX_NAME=VALUE` | a switch of the engine, step 4 |
+| `--set NCX_NAME=VALUE` | a switch of the engine, step 4. For several, write `--set` before each |
 
-**With a launcher of your own**, the program takes the same options as Strata's `strata-nemochonk` and keeps its name. Two things to know:
+**With a launcher of your own**, the program takes the same options as Strata's `strata-nemochonk` and keeps its name. Three things to know:
 
-- Under Windows, always give `--vram-gib` (2 GiB less than the card has) and set `NCX_PAGEABLE_RAM_GIB=0`. Without the first, the engine fills the card to the brim and Windows moves part of it to the RAM: it reads 8 times slower. Without the second, it takes all the RAM.
+- Under Windows, always give `--vram-gib` (2 GiB less than the card has) and `--ram-gib`, and set `NCX_RAM_TOTAL_GIB` to the same number as `--ram-gib`. Without the first, the engine fills the card to the brim and Windows moves part of it to the RAM: it reads 8 times slower. Without the other two, it takes all the RAM.
+- With two Radeons, the one inside the processor included, set `HIP_VISIBLE_DEVICES` to the number of the right one: the engine takes the first it sees.
 - Do not set `NCX_CPU_EXPERTS`, and do not pass `--cpu-experts`: a launcher that does brings back the older, slower way to write.
 
 ## 4. Turn parts off
 
-The engine chooses its settings by itself. `NCX_R3=0` brings all of Strata's kernels back. One by one, with `--set` or as environment variables:
+The engine chooses its settings by itself. `--set NCX_R3=0` brings all of Strata's kernels back. One by one, the same way (`serve.py` ignores the `NCX_` variables of the window, the engine alone reads them):
 
 | Variable | Part |
 |---|---|
 | `NCX_R3_AHEAD=0` | writing: all the kernels of a step launched ahead, on three queues |
 | `NCX_R3_DRAFT=0` | writing: the drafter entirely on the card |
-| `NCX_R3_DECODE=0` | writing: everything at once |
+| `NCX_R3_DECODE=0` | writing: the settings chosen for these cards, kernels launched ahead and drafts at a temperature included |
 | `NCX_READ_CPU=0` | reading: the processor computes part of the experts the card lacks, for prompts of 65 to 4,096 tokens |
 | `NCX_R3_IQ=0` | reading: experts in large batches, in BF16 |
 | `NCX_R3_DSA=0`, `NCX_R3_TOPK=0`, `NCX_R3_MQA=0` | reading: sparse attention |
@@ -210,8 +215,8 @@ HumanEval with both parts: 157 and 160 of 164. That test was not run again with 
 
 ## Limits
 
-- **One card, one PC.** All of this was measured on one RX 7900 XTX. An RX 7900 XT 20 GB gets the kernels, not the settings chosen by themselves. Other Radeons: use [Strata](https://github.com/Niko1221/Strata).
-- **Under Linux, checked but not timed.** With ROCm 7.2.4 on the same card, through WSL (Linux inside Windows): the 65 cases are good, the model writes word for word what it writes under Windows, with and without the drafter, even after 32,800 tokens of reading, and the server starts, answers and stops. WSL makes all of it slow, about 35 tokens per second: there, use the Windows build. This version has not run on a real Linux PC yet, and [your report](../../../issues/new/choose) would be the first.
+- **One card, one PC.** All of this was measured on one RX 7900 XTX. An RX 7900 XT 20 GB gets the same kernels and the same settings, but nobody has run it yet. With only as much memory as that card has, mine wrote 204 to 258 tokens per second. Other Radeons: use [Strata](https://github.com/Niko1221/Strata).
+- **Under Linux, checked but not timed.** With ROCm 7.2.4 on the same card, through WSL (Linux inside Windows): the 65 cases are good, the model writes word for word what it writes under Windows, with and without the drafter, even after 32,800 tokens of reading, and the server starts, answers and stops. WSL makes all of it slow, about 35 tokens per second: there, use the Windows build. This version has not run on a real Linux PC yet, and [your report](https://github.com/Makdok/antchonk/issues/new/choose) would be the first.
 - **One request at a time.** Pictures were not tried with this engine.
 - **A busy processor slows the writing**: with all its threads taken by another program, 120 tokens per second instead of 250.
 - **Too little room for the experts** (a `--vram-gib` far below 22): the engine can stop with `expert pool deadlock`. Version 0.3.1 corrected it for NVIDIA cards only.

@@ -33,7 +33,7 @@ The model comes in several sizes. The larger the file, the closer it is to the o
 | 16 GB: RTX 4060 Ti, 4080, 5070 Ti, 5080 | `IQ3_XXS` | `IQ3_S` |
 | 24 GB: RTX 3090, 4090 | `IQ3_S` | `IQ3_S` |
 
-The RX 7900 XTX has 24 GB too, and takes `IQ3_S`. Its engine is another one, for Windows and Linux: you build it, and download the file by hand. [amd/](../amd/README.md)
+The RX 7900 XTX has 24 GB too, and takes `IQ3_S`. Its engine is another one: a zip for Windows, or your own build for Windows and Linux. You download the file by hand. [amd/](../amd/README.md)
 
 On 8 GB with 32 GB of RAM, `IQ2_S` runs too (`setup.ps1 -Model IQ2_S`), with one expert in six left on the SSD. It is closer to the original and writes slower: 71 to 98 tokens per second on my PC, where `IQ2_XXS` gives 98 to 142. It needs an NVMe SSD.
 
