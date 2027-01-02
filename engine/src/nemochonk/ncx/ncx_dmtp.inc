@@ -132,7 +132,7 @@ bool Engine::load_dmtp(const std::string& path) {
     m.ks_f32 = dalloc<float>((size_t)m.W_mtp, &bytes_state);
     m.vs_f32 = dalloc<float>((size_t)m.W_mtp, &bytes_state);
     m.d_ring_meta = dalloc<ncx::MtpRingMeta>(1, &bytes_state);
-    CK(cudaMallocHost(&m.h_ring_meta, sizeof(ncx::MtpRingMeta)));
+    ncx_small_host(m.h_ring_meta, sizeof(ncx::MtpRingMeta));
     l.ffn_norm = up_bf16(p + "ffn_norm.weight", 1, H);
     l.sc_norm = up_bf16(p + "shortcut_moe_pre_norm.weight", 1, H);
     l.gate = up_bf16(p + "gate.weight", NEXP, H);
@@ -291,10 +291,10 @@ bool Engine::load_dmtp(const std::string& path) {
         m.d_proxy_crow = dalloc<int32_t>((size_t)Mtp::PROXY_TILES * 4);
         m.d_ctx_rows = dalloc<int32_t>((size_t)Mtp::PROXY_CTX);
         m.d_ctx_toks = dalloc<int32_t>((size_t)Mtp::PROXY_CTX);
-        CK(cudaMallocHost(&m.h_ctx_rows, (size_t)Mtp::PROXY_CTX * sizeof(int32_t)));
-        CK(cudaMallocHost(&m.h_ctx_toks, (size_t)Mtp::PROXY_CTX * sizeof(int32_t)));
+        ncx_small_host(m.h_ctx_rows, (size_t)Mtp::PROXY_CTX * sizeof(int32_t));
+        ncx_small_host(m.h_ctx_toks, (size_t)Mtp::PROXY_CTX * sizeof(int32_t));
         m.d_proxy_out = dalloc<ncx::MtpProxyResult>(1);
-        CK(cudaMallocHost(&m.h_proxy_out, sizeof(ncx::MtpProxyResult)));
+        ncx_small_host(m.h_proxy_out, sizeof(ncx::MtpProxyResult));
 
         // Initialize unused context slots to -1 and pack all 16,384 base rows straight from lm_head.q/sc
         CK(cudaMemsetAsync(m.d_dvocab + Mtp::PROXY_BASE, 0xFF, (size_t)Mtp::PROXY_CTX * sizeof(int32_t), st));
@@ -615,7 +615,7 @@ void Engine::mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* 
 }
 
 void Engine::argmax_rows(int n, int* out) {
-    if (!h_amax_pin) CK(cudaMallocHost((void**)&h_amax_pin, 16 * 4));
+    if (!h_amax_pin) ncx_small_host(h_amax_pin, 16 * 4);
     for (int i = 0; i < n; ++i) nc_argmax_f32(d_logits + (size_t)i * VOCAB, VOCAB, d_amax_id + i, d_amax_val + i, st);
     CK(cudaMemcpyAsync(h_amax_pin, d_amax_id, (size_t)n * 4, cudaMemcpyDeviceToHost, st));
     CK(cudaMemcpyAsync(h_amax_pin + 8, d_amax_val, (size_t)n * 4, cudaMemcpyDeviceToHost, st));
